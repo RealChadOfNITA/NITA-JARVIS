@@ -115,7 +115,7 @@ export default function Footer({ onOpenAuth, onNavigateHome }) {
                   rel="noopener noreferrer"
                   className="hover:text-[#c1ff00] transition-colors"
                 >
-                  GitHub Releases (v1.0.0)
+                  GitHub Releases (v2.0.0)
                 </a>
               </li>
             </ul>

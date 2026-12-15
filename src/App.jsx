@@ -7,7 +7,7 @@ import DashboardView from './components/DashboardView';
 import Footer from './components/Footer';
 
 const WINDOWS_DOWNLOAD_URL =
-  'https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v1.0.0/NITA_JARVIS_main.exe';
+  'https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v2.0.0/NITA-JARVIS.exe';
 const MACOS_DOWNLOAD_URL =
   'https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v1.0.1/NITA_JARVIS_macOS.dmg';
 

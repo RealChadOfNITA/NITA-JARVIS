@@ -1,16 +1,15 @@
 """
-NITA JARVIS — Supabase-connected Smart Security Monitor
-
-Windows environment variables required (set once in PowerShell, then reopen it):
-    setx NITA_SUPABASE_URL "https://YOUR_PROJECT.supabase.co"
-    setx NITA_SUPABASE_PUBLISHABLE_KEY "YOUR_PUBLISHABLE_KEY"
+NITA JARVIS — Cloud-connected Smart Security Monitor
 
 Requires: pip install opencv-python requests customtkinter pillow
-Telegram bot credentials stay on the Supabase server; never add them to this file.
+Telegram bot credentials stay on the backend relay; never add them to this file.
 """
 import io
 import math
 import os
+import platform
+import subprocess
+import sys
 import queue
 import re
 import threading
@@ -18,11 +17,6 @@ import time
 import ctypes
 import tkinter as tk
 import webbrowser
-
-try:
-    import keyring  # Windows Credential Manager backend when available
-except ImportError:
-    keyring = None
 from datetime import datetime
 from pathlib import Path
 
@@ -48,50 +42,97 @@ WARMUP_FRAMES = 30                # frames the background model learns before de
 MAX_QUEUED_PHOTOS = 50            # oldest photos are dropped beyond this (limits RAM use offline)
 TELEGRAM_RETRY_START_SECONDS = 5
 TELEGRAM_RETRY_MAX_SECONDS = 60
-TAMPER_CONFIRM_SECONDS = 2.0
-TAMPER_DIFF_THRESHOLD = 0.28
-TAMPER_TEXTURE_THRESHOLD = 18.0
-TAMPER_BRIGHTNESS_LOW = 22.0
-# -------------------- SUPABASE CONFIGURATION --------------------
-# These settings are included in the application.
-# Students do not need to configure Windows environment variables.
+def _resource_path(rel_path: str) -> Path:
+    """Resolve bundled PyInstaller (_MEIPASS) or source-relative resource paths."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / rel_path
 
-SUPABASE_URL = "https://nyebnefribxedujfzuqu.supabase.co"
 
-SUPABASE_KEY = "sb_publishable_KdXCmidLrvv53OktwBitFg_vrhqbYc3"
+def _load_env_file() -> None:
+    """Populate os.environ from bundled or local .env files without overriding existing vars."""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / ".env")
+    candidates.append(Path(__file__).resolve().parent / ".env")
+    candidates.append(Path.cwd() / ".env")
 
+    seen = set()
+    for env_path in candidates:
+        try:
+            resolved = env_path.resolve()
+        except Exception:
+            resolved = env_path
+        if resolved in seen or not env_path.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key:
+                    os.environ.setdefault(key, val)
+        except Exception:
+            pass
+
+
+_load_env_file()
+
+SUPABASE_URL = (
+    os.getenv("NITA_SUPABASE_URL") or os.getenv("VITE_SUPABASE_URL") or ""
+).strip()
+
+SUPABASE_KEY = (
+    os.getenv("NITA_SUPABASE_PUBLISHABLE_KEY")
+    or os.getenv("VITE_SUPABASE_PUBLISHABLE_KEY")
+    or ""
+).strip()
 # Windows: keep the system awake while monitoring (screen may still turn off).
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 
-# -------------------- THEME --------------------
-BG = "#070b14"
-SIDEBAR = "#0a1020"
-PANEL = "#0f172a"
-PANEL_ALT = "#131d35"
-BORDER = "#1e2b4a"
-TEXT = "#e6edf7"
-MUTED = "#7b8bab"
-CYAN = "#22d3ee"
-BLUE = "#3b82f6"
-GREEN = "#34d399"
-RED = "#f87171"
-AMBER = "#fbbf24"
-VIOLET = "#a78bfa"
+# -------------------- THEME (Synced with NITA-JARVIS Acid-Pop Web UI) --------------------
+BG = "#000000"
+SURFACE = "#161616"
+PANEL = "#101012"
+PANEL_ALT = "#1a1a20"
+BORDER = "#2c2c34"
+TEXT = "#faf3e0"
+MUTED = "#a69d8c"
+LIME = "#c1ff00"
+PINK = "#ff16be"
+BLUE = "#4461ff"
+GREEN = "#00a65b"
+RED = "#ff2c2c"
+
+# Semantic aliases preserved for status transitions
+CYAN = LIME
+AMBER = PINK
+VIOLET = PINK
 
 # OpenCV uses BGR
-BGR_CYAN = (238, 211, 34)
-BGR_AMBER = (36, 191, 251)
-BGR_GREEN = (153, 211, 52)
-BGR_RED = (113, 113, 248)
+BGR_LIME = (0, 255, 193)
+BGR_PINK = (190, 22, 255)
+BGR_GREEN = (91, 166, 0)
+BGR_RED = (44, 44, 255)
+BGR_CREAM = (224, 243, 250)
 
-FONT = "Segoe UI"
-MONO = "Consolas"
+BGR_CYAN = BGR_LIME
+BGR_AMBER = BGR_PINK
+
+CURRENT_OS = platform.system()
+DISPLAY_FONT = "Arial Black" if CURRENT_OS == "Windows" else "Helvetica Neue"
+FONT = "Helvetica Neue" if CURRENT_OS == "Darwin" else "Segoe UI"
+MONO = "Menlo" if CURRENT_OS == "Darwin" else "Consolas"
 
 
 # -------------------- HELPERS --------------------
 def timestamp():
-    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S UTC%z")
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z (%z)")
 
 
 def redact(text):
@@ -124,40 +165,39 @@ def put_text_outlined(img, text, org, scale, color, thickness=1):
 
 
 def draw_hud(frame, armed, remaining, alert_active, preview=False):
-    """Futuristic overlay: corner brackets, status, timestamp, arming countdown, alert banner."""
+    """Acid-Pop HUD overlay: corner brackets, status, timestamp, arming countdown, alert banner."""
     h, w = frame.shape[:2]
-    color = BGR_GREEN if armed else (BGR_CYAN if preview else BGR_AMBER)
-    inset, length = 14, 34
+    color = BGR_GREEN if armed else (BGR_PINK if preview else BGR_LIME)
+    inset, length = 16, 38
     for (cx, cy, dx, dy) in ((inset, inset, 1, 1), (w - inset, inset, -1, 1),
                              (inset, h - inset, 1, -1), (w - inset, h - inset, -1, -1)):
-        cv2.line(frame, (cx, cy), (cx + dx * length, cy), color, 2, cv2.LINE_AA)
-        cv2.line(frame, (cx, cy), (cx, cy + dy * length), color, 2, cv2.LINE_AA)
+        cv2.line(frame, (cx, cy), (cx + dx * length, cy), color, 3, cv2.LINE_AA)
+        cv2.line(frame, (cx, cy), (cx, cy + dy * length), color, 3, cv2.LINE_AA)
 
-    status = "ARMED" if armed else ("PREVIEW" if preview else "ARMING")
-    put_text_outlined(frame, f"● {status}", (28, 48 if alert_active else 40), 0.7, color, 2)
+    status = "ARMED · LIVE" if armed else ("PREVIEW ONLY" if preview else "ARMING")
+    put_text_outlined(frame, f"● {status}", (28, 54 if alert_active else 42), 0.72, color, 2)
+    put_text_outlined(frame, "MARK-I SENTINEL", (max(28, w - 195), 42), 0.55, BGR_CREAM, 1)
     put_text_outlined(frame, datetime.now().strftime("%d %b %Y  %H:%M:%S"),
-                      (28, h - 26), 0.55, (230, 237, 247), 1)
+                      (28, h - 24), 0.55, BGR_CREAM, 1)
 
     if preview:
-        put_text_outlined(frame, "Preview only - not monitoring. Press Start monitoring to arm.",
-                          (28, 70), 0.5, (230, 237, 247), 1)
+        put_text_outlined(frame, "Preview only - press ARM MY ROOM to arm.",
+                          (28, 72), 0.5, BGR_CREAM, 1)
 
     if not armed and not preview:
         text = str(max(1, math.ceil(remaining)))
-        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, 4.0, 6)
-        put_text_outlined(frame, text, ((w - tw) // 2, (h + th) // 2), 4.0, BGR_AMBER, 6)
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, 4.2, 6)
+        put_text_outlined(frame, text, ((w - tw) // 2, (h + th) // 2), 4.2, BGR_LIME, 6)
         sub = "Leave the room - monitoring starts soon"
         (sw, _), _ = cv2.getTextSize(sub, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
-        put_text_outlined(frame, sub, ((w - sw) // 2, (h + th) // 2 + 44), 0.7, (230, 237, 247), 2)
+        put_text_outlined(frame, sub, ((w - sw) // 2, (h + th) // 2 + 46), 0.7, BGR_CREAM, 2)
 
     if alert_active:
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (0, 0), (w, 40), (40, 40, 200), -1)
-        cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
+        cv2.rectangle(frame, (0, 0), (w, 42), BGR_RED, -1)
         label = "MOTION DETECTED"
         (lw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.85, 2)
-        cv2.putText(frame, label, ((w - lw) // 2, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.85,
-                    (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(frame, label, ((w - lw) // 2, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.85,
+                    BGR_CREAM, 2, cv2.LINE_AA)
 
 
 # -------------------- ROI SELECTOR (replaces cv2.selectROI) --------------------
@@ -166,7 +206,7 @@ class RoiSelector(ctk.CTkToplevel):
 
     def __init__(self, parent, frame, on_done):
         super().__init__(parent)
-        self.title("Select doorway")
+        self.title("NITA JARVIS — Door Mapping")
         self.configure(fg_color=BG)
         self.resizable(False, False)
         self.on_done = on_done
@@ -178,16 +218,16 @@ class RoiSelector(ctk.CTkToplevel):
         self.photo = ImageTk.PhotoImage(Image.fromarray(rgb))
 
         ctk.CTkLabel(
-            self, text="Drag a rectangle around the doorway",
-            font=ctk.CTkFont(family=FONT, size=16, weight="bold"), text_color=TEXT
+            self, text="DRAG A RECTANGLE AROUND THE DOORWAY",
+            font=ctk.CTkFont(family=DISPLAY_FONT, size=16, weight="bold"), text_color=TEXT
         ).pack(pady=(16, 2))
         ctk.CTkLabel(
             self, text="Motion is only checked inside this box. Confirm when you're happy.",
             font=ctk.CTkFont(family=FONT, size=12), text_color=MUTED
         ).pack(pady=(0, 10))
 
-        self.canvas = tk.Canvas(self, width=self.dw, height=self.dh, highlightthickness=1,
-                                highlightbackground=BORDER, bg="#000000", cursor="crosshair")
+        self.canvas = tk.Canvas(self, width=self.dw, height=self.dh, highlightthickness=2,
+                                highlightbackground=LIME, bg="#000000", cursor="crosshair")
         self.canvas.pack(padx=18)
         self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
 
@@ -200,13 +240,15 @@ class RoiSelector(ctk.CTkToplevel):
 
         row = ctk.CTkFrame(self, fg_color="transparent")
         row.pack(pady=14)
-        ctk.CTkButton(row, text="Confirm", width=120, fg_color=CYAN, hover_color="#0891b2",
-                      text_color="#04121c", font=ctk.CTkFont(family=FONT, weight="bold"),
+        ctk.CTkButton(row, text="CONFIRM", width=130, corner_radius=20, fg_color=LIME,
+                      hover_color="#a8e000", text_color="#000000",
+                      font=ctk.CTkFont(family=FONT, weight="bold"),
                       command=self._confirm).pack(side="left", padx=6)
-        ctk.CTkButton(row, text="Use full frame", width=130, fg_color=PANEL_ALT, hover_color=BORDER,
-                      text_color=TEXT, command=self._full_frame).pack(side="left", padx=6)
-        ctk.CTkButton(row, text="Cancel", width=100, fg_color="transparent", border_width=1,
-                      border_color=BORDER, hover_color=PANEL_ALT, text_color=MUTED,
+        ctk.CTkButton(row, text="Use full frame", width=130, corner_radius=20, fg_color=PANEL_ALT,
+                      hover_color=BORDER, text_color=TEXT,
+                      command=self._full_frame).pack(side="left", padx=6)
+        ctk.CTkButton(row, text="Cancel", width=100, corner_radius=20, fg_color="transparent",
+                      border_width=1, border_color=BORDER, hover_color=PANEL_ALT, text_color=MUTED,
                       command=self.destroy).pack(side="left", padx=6)
 
         self.after(200, self._focus)
@@ -226,7 +268,7 @@ class RoiSelector(ctk.CTkToplevel):
         self.start = self._clamp(event.x, event.y)
         if self.rect_id:
             self.canvas.delete(self.rect_id)
-        self.rect_id = self.canvas.create_rectangle(*self.start, *self.start, outline=CYAN, width=2, dash=(6, 3))
+        self.rect_id = self.canvas.create_rectangle(*self.start, *self.start, outline=LIME, width=2, dash=(6, 3))
 
     def _drag(self, event):
         if self.start and self.rect_id:
@@ -259,10 +301,17 @@ class NitaJarvisApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("NITA JARVIS — Smart Security")
-        self.geometry("1280x860")
-        self.minsize(1060, 780)
+        self.title("NITA JARVIS — Mark-I Hostel Sentinel")
+        self.geometry("1380x860")
+        self.minsize(1160, 740)
         self.configure(fg_color=BG)
+        if platform.system() == "Windows":
+            try:
+                ico = _resource_path("nita-jarviis-icon.ico")
+                if ico.is_file():
+                    self.iconbitmap(str(ico))
+            except Exception:
+                pass
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
@@ -287,8 +336,6 @@ class NitaJarvisApp(ctk.CTk):
         self.supabase_user_email = ""
         self.supabase_authenticated = False
         self.telegram_linked = False
-        self.telegram_link_polling = False
-        self.telegram_poll_generation = 0
         self.auth_lock = threading.Lock()
 
         self.motion_events = 0
@@ -299,11 +346,6 @@ class NitaJarvisApp(ctk.CTk):
         self.arm_deadline = None      # time.monotonic() value
         self._armed_ui = False
         self._last_beep_sec = None
-        self.tamper_enabled = True
-        self.siren_stop_event = threading.Event()
-        self.siren_thread = None
-        self.tamper_latched = False
-        self._last_tamper_alert = 0.0
 
         self.hostel_name = "RNT hostel"
         self.block_number = ""
@@ -312,13 +354,15 @@ class NitaJarvisApp(ctk.CTk):
         self.cards = {}
         self.badge_state = "offline"
         self._pulse_on = False
+        self._preview_ctk_image = None
+        self._preview_size = (0, 0)
 
         self.blank_image = ctk.CTkImage(Image.new("RGBA", (2, 2), (0, 0, 0, 0)), size=(2, 2))
 
         self._build_ui()
         self._set_card("camera", "Stopped", MUTED)
-        self._set_card("telegram", "Not connected", MUTED)
         self._set_card("motion", "Waiting", MUTED)
+        self._set_card("telegram", "Not connected", MUTED)
 
         self.sender_thread = threading.Thread(target=self._telegram_sender_loop, daemon=True)
         self.sender_thread.start()
@@ -327,10 +371,9 @@ class NitaJarvisApp(ctk.CTk):
         self.after(33, self._refresh_preview)
         self.after(200, self._drain_activity)
         self.after(100, self._tick_countdown)
-        self.after(600, self._pulse)
+        self.after(500, self._pulse)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self._log("Welcome to NITA Jarvis. Sign in once; this app can restore your session using Windows Credential Manager when keyring is installed.", "info")
-        self.after(700, self._try_restore_session)
+        self._log("Welcome to NITA Jarvis. Sign in to Cloud Sync, link Telegram, and click ARM MY ROOM.", "info")
 
     # -------------------- thread-safe UI calls --------------------
     def _ui(self, fn):
@@ -352,276 +395,348 @@ class NitaJarvisApp(ctk.CTk):
                 self._log(f"UI error: {exc}", "err")
         self.after(50, self._drain_ui)
 
-    # -------------------- UI --------------------
+    # -------------------- UI ARCHITECTURE (Single-Screen Above-the-Fold Hero Hub) --------------------
     def _build_ui(self):
-        self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)
 
-        # ---------- sidebar ----------
-        self.sidebar = ctk.CTkFrame(self, width=240, corner_radius=0, fg_color=SIDEBAR,
-                                    border_width=0)
-        self.sidebar.grid(row=0, column=0, sticky="nsew")
-        self.sidebar.grid_propagate(False)
+        # ---------- 1. Top Hero Command Bar (#161616) ----------
+        topbar = ctk.CTkFrame(self, height=78, corner_radius=0, fg_color=SURFACE)
+        topbar.grid(row=0, column=0, sticky="ew")
+        topbar.grid_columnconfigure(1, weight=1)
+        topbar.grid_propagate(False)
 
-        logo = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        logo.pack(fill="x", padx=20, pady=(28, 2))
-        ctk.CTkLabel(logo, text="◉", text_color=CYAN,
-                     font=ctk.CTkFont(family=FONT, size=30, weight="bold")).pack(side="left")
-        ctk.CTkLabel(logo, text=" NITA JARVIS", text_color=TEXT,
-                     font=ctk.CTkFont(family=FONT, size=21, weight="bold")).pack(side="left", pady=(4, 0))
-        ctk.CTkLabel(self.sidebar, text="SMART SECURITY MONITOR", text_color=MUTED,
-                     font=ctk.CTkFont(family=FONT, size=10, weight="bold")).pack(anchor="w", padx=22, pady=(0, 26))
+        brand = ctk.CTkFrame(topbar, fg_color="transparent")
+        brand.grid(row=0, column=0, sticky="w", padx=22, pady=12)
+        mark = ctk.CTkFrame(brand, width=44, height=44, corner_radius=12, fg_color=BG,
+                            border_width=2, border_color=LIME)
+        mark.pack(side="left")
+        mark.pack_propagate(False)
+        ctk.CTkLabel(mark, text="◉", text_color=LIME,
+                     font=ctk.CTkFont(family=DISPLAY_FONT, size=21, weight="bold")).place(relx=0.5, rely=0.5, anchor="center")
 
-        ctk.CTkLabel(
-            self.sidebar, text="▣   Dashboard", height=42, anchor="w",
-            fg_color=PANEL_ALT, corner_radius=10, text_color=CYAN,
-            font=ctk.CTkFont(family=FONT, size=14, weight="bold")
-        ).pack(fill="x", padx=14, pady=4)
+        brand_txt = ctk.CTkFrame(brand, fg_color="transparent")
+        brand_txt.pack(side="left", padx=(12, 0))
+        title_line = ctk.CTkFrame(brand_txt, fg_color="transparent")
+        title_line.pack(anchor="w")
+        ctk.CTkLabel(title_line, text="NITA ", text_color=TEXT,
+                     font=ctk.CTkFont(family=DISPLAY_FONT, size=20, weight="bold")).pack(side="left")
+        ctk.CTkLabel(title_line, text="JARVIS", text_color=LIME,
+                     font=ctk.CTkFont(family=DISPLAY_FONT, size=20, weight="bold")).pack(side="left")
+        ctk.CTkLabel(brand_txt, text="MARK-I HOSTEL SENTINEL  ·  COMMAND CENTER", text_color=MUTED,
+                     font=ctk.CTkFont(family=MONO, size=9, weight="bold")).pack(anchor="w")
 
-        self._sidebar_heading("MONITORING")
+        # Center-Right Telemetry + #1 Hero Control: ARM MY ROOM
+        right_bar = ctk.CTkFrame(topbar, fg_color="transparent")
+        right_bar.grid(row=0, column=2, sticky="e", padx=22)
 
-        self.start_button = ctk.CTkButton(
-            self.sidebar, text="▶   Start monitoring", height=44, corner_radius=10,
-            fg_color=CYAN, hover_color="#0891b2", text_color="#04121c",
-            text_color_disabled="#3b4a68", font=ctk.CTkFont(family=FONT, size=14, weight="bold"),
-            command=self.start_monitoring
+        status_stack = ctk.CTkFrame(right_bar, fg_color="transparent")
+        status_stack.pack(side="left", padx=(0, 18))
+        self.live_badge = ctk.CTkLabel(
+            status_stack, text="● DISARMED · OFFLINE", text_color=MUTED,
+            font=ctk.CTkFont(family=MONO, size=11, weight="bold")
         )
-        self.start_button.pack(fill="x", padx=14, pady=5)
-
-        self.stop_button = ctk.CTkButton(
-            self.sidebar, text="■   Stop monitoring", height=44, corner_radius=10,
-            fg_color=PANEL_ALT, hover_color="#7f1d1d", text_color=RED,
-            text_color_disabled="#3b4a68", font=ctk.CTkFont(family=FONT, size=14, weight="bold"),
-            command=self.stop_monitoring, state="disabled"
+        self.live_badge.pack(anchor="e")
+        self.clock_label = ctk.CTkLabel(
+            status_stack, text="", text_color=TEXT,
+            font=ctk.CTkFont(family=MONO, size=12, weight="bold")
         )
-        self.stop_button.pack(fill="x", padx=14, pady=5)
-
-        self.roi_button = ctk.CTkButton(
-            self.sidebar, text="⌖   Select doorway", height=40, corner_radius=10,
-            fg_color="transparent", hover_color=PANEL_ALT, text_color=TEXT,
-            border_width=1, border_color=BORDER, font=ctk.CTkFont(family=FONT, size=13),
-            command=self.select_doorway
-        )
-        self.roi_button.pack(fill="x", padx=14, pady=5)
-
-        self._sidebar_heading("STUDENT LOGIN")
-        self.email_entry = ctk.CTkEntry(self.sidebar, placeholder_text="Email address", height=34)
-        self.email_entry.pack(fill="x", padx=14, pady=4)
-        self.password_entry = ctk.CTkEntry(self.sidebar, placeholder_text="Password", show="●", height=34)
-        self.password_entry.pack(fill="x", padx=14, pady=4)
-        self.login_button = ctk.CTkButton(
-            self.sidebar, text="Log in", height=36, corner_radius=9,
-            fg_color=BLUE, hover_color="#2563eb", text_color="white",
-            font=ctk.CTkFont(family=FONT, size=12, weight="bold"), command=self.handle_login)
-        self.login_button.pack(fill="x", padx=14, pady=4)
-        self._sidebar_heading("TELEGRAM ALERTS")
-        ctk.CTkLabel(self.sidebar,
-            text="Log in first. Then link your Telegram account using the button below.",
-            justify="left", wraplength=196, text_color=MUTED,
-            font=ctk.CTkFont(family=FONT, size=11)).pack(anchor="w", padx=20, pady=(0, 8))
-        self.connect_button = ctk.CTkButton(
-            self.sidebar, text="Link Telegram", height=36, corner_radius=9,
-            fg_color=PANEL_ALT, hover_color=BORDER, text_color=TEXT,
-            font=ctk.CTkFont(family=FONT, size=12), command=self.create_telegram_link)
-        self.connect_button.pack(fill="x", padx=14, pady=4)
-        self.status_button = ctk.CTkButton(
-            self.sidebar, text="Check Telegram status", height=34, corner_radius=9,
-            fg_color="transparent", hover_color=PANEL_ALT, text_color=CYAN,
-            border_width=1, border_color=BORDER,
-            font=ctk.CTkFont(family=FONT, size=11), command=self.check_telegram_link)
-        self.status_button.pack(fill="x", padx=14, pady=4)
-
-        ctk.CTkLabel(self.sidebar, text=f"Arming delay: {ARM_DELAY_SECONDS}s", text_color=MUTED,
-                     font=ctk.CTkFont(family=FONT, size=11)).pack(side="bottom", anchor="w", padx=20, pady=18)
-
-        # ---------- main ----------
-        self.main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
-        self.main.grid(row=0, column=1, sticky="nsew")
-        self.main.grid_columnconfigure(0, weight=1)
-        self.main.grid_rowconfigure(3, weight=1)
-
-        header = ctk.CTkFrame(self.main, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=28, pady=(24, 10))
-        header.grid_columnconfigure(0, weight=1)
-        title_box = ctk.CTkFrame(header, fg_color="transparent")
-        title_box.grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(title_box, text="Command center", text_color=TEXT,
-                     font=ctk.CTkFont(family=FONT, size=28, weight="bold")).pack(anchor="w")
-        ctk.CTkLabel(title_box, text="Motion-triggered photo alerts straight to your Telegram.",
-                     text_color=MUTED, font=ctk.CTkFont(family=FONT, size=12)).pack(anchor="w")
-        self.clock_label = ctk.CTkLabel(header, text="", text_color=CYAN,
-                                        font=ctk.CTkFont(family=MONO, size=14, weight="bold"))
-        self.clock_label.grid(row=0, column=1, sticky="e")
+        self.clock_label.pack(anchor="e")
         self._update_clock()
 
-        # Large, quick-action control: normal daily workflow is one click to arm.
         self.quick_arm_button = ctk.CTkButton(
-            header, text="⚡  ARM MY ROOM", height=46, corner_radius=12,
-            fg_color=CYAN, hover_color="#0891b2", text_color="#04121c",
-            font=ctk.CTkFont(family=FONT, size=16, weight="bold"),
+            right_bar, text="⚡  ARM MY ROOM", width=210, height=48, corner_radius=24,
+            fg_color=LIME, hover_color="#a8e000", text_color="#000000",
+            text_color_disabled="#10291c",
+            font=ctk.CTkFont(family=DISPLAY_FONT, size=15, weight="bold"),
             command=self.start_monitoring
         )
-        self.quick_arm_button.grid(row=0, column=2, sticky="e", padx=(16, 0))
+        self.quick_arm_button.pack(side="left")
 
-        # location panel
-        location_panel = ctk.CTkFrame(self.main, fg_color=PANEL, corner_radius=14,
-                                      border_width=1, border_color=BORDER)
-        location_panel.grid(row=1, column=0, sticky="ew", padx=22, pady=(0, 6))
-        location_panel.grid_columnconfigure(0, weight=1)
+        ctk.CTkFrame(self, height=1, fg_color=BORDER, corner_radius=0).grid(row=0, column=0, sticky="sew")
 
-        ctk.CTkLabel(location_panel, text="⌂  HOSTEL LOCATION", text_color=MUTED,
-                     font=ctk.CTkFont(family=FONT, size=10, weight="bold")
-                     ).grid(row=0, column=0, sticky="w", padx=16, pady=(10, 4), columnspan=4)
+        # ---------- 2. Compact Telemetry & Hostel Location Strip ----------
+        strip = ctk.CTkFrame(self, fg_color="transparent")
+        strip.grid(row=1, column=0, sticky="ew", padx=22, pady=(10, 6))
+        strip.grid_columnconfigure((0, 1, 2), weight=1)
+        strip.grid_columnconfigure(3, weight=2)
 
+        self._status_card(strip, 0, "camera", "CAMERA", "◉", "Stopped")
+        self._status_card(strip, 1, "motion", "MOTION", "≋", "Waiting")
+        self._status_card(strip, 2, "telegram", "TELEGRAM", "✈", "Not connected")
+
+        # Compact inline Hostel Location bar (always accessible, never competes with hero controls)
+        loc_bar = ctk.CTkFrame(strip, fg_color=SURFACE, corner_radius=14,
+                               border_width=1, border_color=BORDER)
+        loc_bar.grid(row=0, column=3, sticky="nsew", padx=(8, 0), pady=2)
+
+        loc_top = ctk.CTkFrame(loc_bar, fg_color="transparent")
+        loc_top.pack(fill="x", padx=10, pady=(7, 4))
         self.hostel_picker = ctk.CTkSegmentedButton(
-            location_panel, values=["RNT hostel", "Aryabhatta hostel", "Gargi hostel"],
-            selected_color=BLUE, selected_hover_color="#2563eb",
-            unselected_color=PANEL_ALT, unselected_hover_color=BORDER,
-            text_color=TEXT, fg_color=PANEL_ALT, font=ctk.CTkFont(family=FONT, size=12),
+            loc_top, values=["RNT hostel", "Aryabhatta hostel", "Gargi hostel"],
+            selected_color=BLUE, selected_hover_color="#334ee6",
+            unselected_color=BG, unselected_hover_color=PANEL_ALT,
+            text_color=TEXT, fg_color=BG, height=28,
+            font=ctk.CTkFont(family=FONT, size=11, weight="bold"),
             command=self._hostel_selection_changed
         )
         self.hostel_picker.set("RNT hostel")
-        self.hostel_picker.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
+        self.hostel_picker.pack(fill="x")
 
-        entry_style = dict(fg_color="#0b1222", border_color=BORDER, text_color=TEXT,
-                           placeholder_text_color=MUTED, corner_radius=8, height=32,
-                           font=ctk.CTkFont(family=FONT, size=12))
-        self.block_entry = ctk.CTkEntry(location_panel, placeholder_text="Block (e.g. A or 2)",
-                                        width=170, **entry_style)
-        self.block_entry.grid(row=1, column=1, padx=(0, 8), pady=(0, 10))
-        self.room_entry = ctk.CTkEntry(location_panel, placeholder_text="Room (e.g. 204)",
-                                       width=170, **entry_style)
-        self.room_entry.grid(row=1, column=2, padx=(0, 8), pady=(0, 10))
+        loc_bot = ctk.CTkFrame(loc_bar, fg_color="transparent")
+        loc_bot.pack(fill="x", padx=10, pady=(0, 7))
+        entry_sm = dict(fg_color=BG, border_color=BORDER, text_color=TEXT,
+                        placeholder_text_color=MUTED, corner_radius=8, height=28,
+                        font=ctk.CTkFont(family=FONT, size=11))
+        self.block_entry = ctk.CTkEntry(loc_bot, placeholder_text="Block", width=80, **entry_sm)
+        self.block_entry.pack(side="left", padx=(0, 6))
+        self.room_entry = ctk.CTkEntry(loc_bot, placeholder_text="Room", width=80, **entry_sm)
+        self.room_entry.pack(side="left", padx=(0, 6))
         self.apply_location_button = ctk.CTkButton(
-            location_panel, text="Apply", width=100, height=32, corner_radius=8,
-            fg_color=CYAN, hover_color="#0891b2", text_color="#04121c",
-            font=ctk.CTkFont(family=FONT, size=12, weight="bold"), command=self._apply_location
+            loc_bot, text="APPLY", width=70, height=28, corner_radius=14,
+            fg_color=PANEL_ALT, hover_color=LIME, text_color=LIME,
+            border_width=1, border_color=LIME,
+            font=ctk.CTkFont(family=MONO, size=10, weight="bold"),
+            command=self._apply_location
         )
-        self.apply_location_button.grid(row=1, column=3, padx=(0, 14), pady=(0, 10))
-
+        self.apply_location_button.pack(side="left", padx=(0, 8))
         self.location_status = ctk.CTkLabel(
-            location_panel, text="Alert location: RNT hostel  |  Block: not set  |  Room: not set",
-            text_color=MUTED, font=ctk.CTkFont(family=FONT, size=11), anchor="w"
+            loc_bot, text="RNT hostel · Block — · Room —",
+            text_color=MUTED, font=ctk.CTkFont(family=MONO, size=10), anchor="w"
         )
-        self.location_status.grid(row=2, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 10))
+        self.location_status.pack(side="left", fill="x", expand=True)
 
-        # status cards
-        cards = ctk.CTkFrame(self.main, fg_color="transparent")
-        cards.grid(row=2, column=0, sticky="ew", padx=16, pady=6)
-        for col in range(4):
-            cards.grid_columnconfigure(col, weight=1)
-        self._status_card(cards, 0, "camera", "CAMERA", "◉", "Stopped")
-        self._status_card(cards, 1, "motion", "MOTION", "≋", "Waiting")
-        self._status_card(cards, 2, "telegram", "TELEGRAM", "✈", "Not connected")
-        self._status_card(cards, 3, "tamper", "TAMPER GUARD", "⌑", "Standby")
+        # ---------- 3. Main Single-Screen Workspace (All 5 Core Controls Visible!) ----------
+        workspace = ctk.CTkFrame(self, fg_color="transparent")
+        workspace.grid(row=2, column=0, sticky="nsew", padx=22, pady=(4, 8))
+        workspace.grid_columnconfigure(0, weight=13)
+        workspace.grid_columnconfigure(1, weight=9)
+        workspace.grid_rowconfigure(0, weight=1)
 
-        # content
-        content = ctk.CTkFrame(self.main, fg_color="transparent")
-        content.grid(row=3, column=0, sticky="nsew", padx=22, pady=(8, 8))
-        content.grid_columnconfigure(0, weight=3)
-        content.grid_columnconfigure(1, weight=2)
-        content.grid_rowconfigure(0, weight=1)
-
-        camera_panel = ctk.CTkFrame(content, fg_color=PANEL, corner_radius=16,
-                                    border_width=1, border_color=BORDER)
+        # LEFT: Live Camera Feed + Prominent Controls #2 (Start/Stop Monitoring) & #3 (Door Mapping)
+        camera_panel = ctk.CTkFrame(workspace, fg_color=SURFACE, corner_radius=20,
+                                    border_width=2, border_color=BORDER)
         camera_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         camera_panel.grid_columnconfigure(0, weight=1)
         camera_panel.grid_rowconfigure(2, weight=1)
 
-        camera_header = ctk.CTkFrame(camera_panel, fg_color="transparent")
-        camera_header.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 8))
-        ctk.CTkLabel(camera_header, text="Live camera", text_color=TEXT,
-                     font=ctk.CTkFont(family=FONT, size=17, weight="bold")).pack(side="left")
-        self.live_badge = ctk.CTkLabel(camera_header, text="● OFFLINE", text_color=MUTED,
-                                       font=ctk.CTkFont(family=FONT, size=11, weight="bold"))
-        self.live_badge.pack(side="right")
-        self.countdown_label = ctk.CTkLabel(camera_header, text="", text_color=AMBER,
+        cam_hdr = ctk.CTkFrame(camera_panel, fg_color="transparent")
+        cam_hdr.grid(row=0, column=0, sticky="ew", padx=18, pady=(12, 6))
+        ctk.CTkLabel(cam_hdr, text="LIVE WEBCAM SENTINEL", text_color=TEXT,
+                     font=ctk.CTkFont(family=DISPLAY_FONT, size=15, weight="bold")).pack(side="left")
+        self.countdown_label = ctk.CTkLabel(cam_hdr, text="", text_color=LIME,
                                             font=ctk.CTkFont(family=MONO, size=13, weight="bold"))
-        self.countdown_label.pack(side="right", padx=14)
+        self.countdown_label.pack(side="right")
 
         self.arm_progress = ctk.CTkProgressBar(camera_panel, height=6, corner_radius=3,
-                                               fg_color=BORDER, progress_color=AMBER)
+                                               fg_color=BG, progress_color=LIME)
         self.arm_progress.set(0)
-        self.arm_progress.grid(row=1, column=0, sticky="ew", padx=18, pady=(0, 10))
+        self.arm_progress.grid(row=1, column=0, sticky="ew", padx=18, pady=(0, 8))
         self.arm_progress.grid_remove()
 
-        self.preview_holder = ctk.CTkFrame(camera_panel, fg_color="#05080f", corner_radius=12,
-                                           width=480, height=300)
-        self.preview_holder.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        self.preview_holder = ctk.CTkFrame(camera_panel, fg_color=BG, corner_radius=14,
+                                           border_width=1, border_color=BORDER, width=480, height=280)
+        self.preview_holder.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 10))
         self.preview_label = ctk.CTkLabel(self.preview_holder, text="", fg_color="transparent",
-                                          text_color=MUTED, font=ctk.CTkFont(family=FONT, size=15))
+                                          text_color=MUTED, font=ctk.CTkFont(family=FONT, size=14))
         self.preview_label.place(relx=0.5, rely=0.5, anchor="center")
         self._show_placeholder()
 
-        right_panel = ctk.CTkFrame(content, fg_color=PANEL, corner_radius=16,
-                                   border_width=1, border_color=BORDER)
-        right_panel.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        right_panel.grid_columnconfigure(0, weight=1)
-        right_panel.grid_rowconfigure(2, weight=1)
+        # High-Visibility Primary Action Dock (#2 Start/Stop Monitoring + #3 Door Mapping)
+        action_dock = ctk.CTkFrame(camera_panel, fg_color=BG, corner_radius=16,
+                                   border_width=2, border_color=BORDER)
+        action_dock.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 14))
+        action_dock.grid_columnconfigure((0, 1, 2), weight=1)
 
-        act_header = ctk.CTkFrame(right_panel, fg_color="transparent")
-        act_header.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 2))
-        ctk.CTkLabel(act_header, text="Activity", text_color=TEXT,
-                     font=ctk.CTkFont(family=FONT, size=17, weight="bold")).pack(side="left")
-        self.tamper_switch = ctk.CTkSwitch(
-            act_header, text="Tamper guard", command=self._toggle_tamper,
-            text_color=CYAN, font=ctk.CTkFont(family=FONT, size=11)
+        self.start_button = ctk.CTkButton(
+            action_dock, text="▶  START MONITORING", height=48, corner_radius=24,
+            fg_color=LIME, hover_color="#a8e000", text_color="#000000",
+            text_color_disabled="#3a3a42",
+            font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
+            command=self.start_monitoring
         )
-        self.tamper_switch.select()
-        self.tamper_switch.pack(side="right", padx=(6, 10))
-        ctk.CTkButton(act_header, text="Clear", width=56, height=24, corner_radius=8,
-                      fg_color=PANEL_ALT, hover_color=BORDER, text_color=MUTED,
-                      font=ctk.CTkFont(family=FONT, size=11), command=self._clear_log).pack(side="right")
+        self.start_button.grid(row=0, column=0, sticky="ew", padx=(10, 5), pady=10)
+
+        self.stop_button = ctk.CTkButton(
+            action_dock, text="■  STOP MONITORING", height=48, corner_radius=24,
+            fg_color=PANEL_ALT, hover_color=RED, text_color=RED,
+            border_width=2, border_color=RED,
+            text_color_disabled="#4a4a55",
+            font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
+            command=self.stop_monitoring, state="disabled"
+        )
+        self.stop_button.grid(row=0, column=1, sticky="ew", padx=5, pady=10)
+
+        self.roi_button = ctk.CTkButton(
+            action_dock, text="⌖  DOOR MAPPING", height=48, corner_radius=24,
+            fg_color=SURFACE, hover_color=PINK, text_color=TEXT,
+            border_width=2, border_color=PINK,
+            font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
+            command=self.select_doorway
+        )
+        self.roi_button.grid(row=0, column=2, sticky="ew", padx=(5, 10), pady=10)
+
+        # RIGHT COLUMN: Top Priority Cards (#4 Account Login / Cloud Sync + #5 Telegram Linking) + Subordinate Log
+        right_col = ctk.CTkFrame(workspace, fg_color="transparent")
+        right_col.grid(row=0, column=1, sticky="nsew")
+        right_col.grid_columnconfigure(0, weight=1)
+        right_col.grid_rowconfigure(1, weight=1)
+
+        cards_row = ctk.CTkFrame(right_col, fg_color="transparent")
+        cards_row.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        cards_row.grid_columnconfigure((0, 1), weight=1)
+
+        # #4 ACCOUNT LOGIN / CLOUD SYNC CARD (Zero "Supabase" wording!)
+        auth_card = ctk.CTkFrame(cards_row, fg_color=SURFACE, corner_radius=18,
+                                 border_width=2, border_color=BLUE)
+        auth_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        ctk.CTkLabel(auth_card, text="⬡  CLOUD SYNC", text_color=BLUE,
+                     font=ctk.CTkFont(family=MONO, size=10, weight="bold")).pack(anchor="w", padx=16, pady=(14, 2))
+        ctk.CTkLabel(auth_card, text="ACCOUNT LOGIN", text_color=TEXT,
+                     font=ctk.CTkFont(family=DISPLAY_FONT, size=16, weight="bold")).pack(anchor="w", padx=16)
+
+        self.auth_status_label = ctk.CTkLabel(
+            auth_card, text="● SIGNED OUT", text_color=MUTED,
+            font=ctk.CTkFont(family=MONO, size=10, weight="bold")
+        )
+        self.auth_status_label.pack(anchor="w", padx=16, pady=(2, 10))
+
+        self.email_entry = ctk.CTkEntry(
+            auth_card, placeholder_text="Email address", height=36,
+            fg_color=BG, border_color=BORDER, text_color=TEXT,
+            placeholder_text_color=MUTED, corner_radius=10
+        )
+        self.email_entry.pack(fill="x", padx=16, pady=(0, 8))
+        self.password_entry = ctk.CTkEntry(
+            auth_card, placeholder_text="Password", show="●", height=36,
+            fg_color=BG, border_color=BORDER, text_color=TEXT,
+            placeholder_text_color=MUTED, corner_radius=10
+        )
+        self.password_entry.pack(fill="x", padx=16, pady=(0, 12))
+
+        self.login_button = ctk.CTkButton(
+            auth_card, text="USER SIGN-IN", height=42, corner_radius=21,
+            fg_color=BLUE, hover_color="#334ee6", text_color=TEXT,
+            font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
+            command=self.handle_login
+        )
+        self.login_button.pack(fill="x", padx=16, pady=(0, 16))
+
+        # #5 TELEGRAM LINKING CARD
+        tg_card = ctk.CTkFrame(cards_row, fg_color=SURFACE, corner_radius=18,
+                               border_width=2, border_color=PINK)
+        tg_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        ctk.CTkLabel(tg_card, text="✈  ALERT BOT", text_color=PINK,
+                     font=ctk.CTkFont(family=MONO, size=10, weight="bold")).pack(anchor="w", padx=16, pady=(14, 2))
+        ctk.CTkLabel(tg_card, text="TELEGRAM LINKING", text_color=TEXT,
+                     font=ctk.CTkFont(family=DISPLAY_FONT, size=16, weight="bold")).pack(anchor="w", padx=16)
+
+        self.tg_status_pill = ctk.CTkLabel(
+            tg_card, text="● NOT CONNECTED", text_color=MUTED,
+            font=ctk.CTkFont(family=MONO, size=10, weight="bold")
+        )
+        self.tg_status_pill.pack(anchor="w", padx=16, pady=(2, 8))
+
+        ctk.CTkLabel(
+            tg_card,
+            text="Sign in first, open your bot link, press Start in Telegram, then verify.",
+            justify="left", wraplength=220, text_color=MUTED,
+            font=ctk.CTkFont(family=FONT, size=11)
+        ).pack(anchor="w", padx=16, pady=(0, 14))
+
+        self.connect_button = ctk.CTkButton(
+            tg_card, text="LINK TELEGRAM", height=42, corner_radius=21,
+            fg_color=PINK, hover_color="#d90fa0", text_color=TEXT,
+            font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
+            command=self.create_telegram_link
+        )
+        self.connect_button.pack(fill="x", padx=16, pady=(0, 8))
+
+        self.status_button = ctk.CTkButton(
+            tg_card, text="CHECK STATUS", height=36, corner_radius=18,
+            fg_color=BG, hover_color=PANEL_ALT, text_color=LIME,
+            border_width=1, border_color=LIME,
+            font=ctk.CTkFont(family=MONO, size=11, weight="bold"),
+            command=self.check_telegram_link
+        )
+        self.status_button.pack(fill="x", padx=16, pady=(0, 16))
+
+        # Subordinate Activity Log (visually quieter than the 5 hero controls)
+        log_panel = ctk.CTkFrame(right_col, fg_color=PANEL, corner_radius=16,
+                                 border_width=1, border_color=BORDER)
+        log_panel.grid(row=1, column=0, sticky="nsew")
+        log_panel.grid_columnconfigure(0, weight=1)
+        log_panel.grid_rowconfigure(2, weight=1)
+
+        log_hdr = ctk.CTkFrame(log_panel, fg_color="transparent")
+        log_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 2))
+        ctk.CTkLabel(log_hdr, text="ACTIVITY LOG", text_color=MUTED,
+                     font=ctk.CTkFont(family=MONO, size=11, weight="bold")).pack(side="left")
+        ctk.CTkButton(log_hdr, text="CLEAR", width=56, height=22, corner_radius=11,
+                      fg_color=BG, hover_color=PANEL_ALT, text_color=MUTED,
+                      border_width=1, border_color=BORDER,
+                      font=ctk.CTkFont(family=MONO, size=9, weight="bold"),
+                      command=self._clear_log).pack(side="right")
 
         self.activity_summary = ctk.CTkLabel(
-            right_panel, text="Motion events: 0     Last event: —",
-            text_color=MUTED, font=ctk.CTkFont(family=FONT, size=11))
-        self.activity_summary.grid(row=1, column=0, sticky="w", padx=18, pady=(0, 8))
+            log_panel, text="Motion events: 0  ·  Last event: —",
+            text_color=LIME, font=ctk.CTkFont(family=MONO, size=10, weight="bold"), anchor="w"
+        )
+        self.activity_summary.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 6))
 
         self.activity_box = ctk.CTkTextbox(
-            right_panel, fg_color="#0b1222", text_color="#94a3b8", corner_radius=10,
-            font=ctk.CTkFont(family=MONO, size=12), wrap="word", border_width=1, border_color=BORDER
+            log_panel, fg_color=BG, text_color=TEXT, corner_radius=10,
+            font=ctk.CTkFont(family=MONO, size=11), wrap="word", border_width=1, border_color=BORDER
         )
         self.activity_box.grid(row=2, column=0, sticky="nsew", padx=12, pady=(0, 12))
-        for level, color in (("ok", GREEN), ("warn", AMBER), ("err", RED),
-                             ("alert", VIOLET), ("info", "#94a3b8")):
+        for level, color in (("ok", LIME), ("warn", TEXT), ("err", RED),
+                             ("alert", PINK), ("info", MUTED)):
             self.activity_box.tag_config(level, foreground=color)
         self.activity_box.configure(state="disabled")
 
+        # ---------- 4. Footer Privacy Strip ----------
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=3, column=0, sticky="ew", padx=24, pady=(0, 8))
+        footer.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            self.main,
-            text="Privacy: use this camera only where you have permission. Alerts need internet access.",
-            text_color=MUTED, font=ctk.CTkFont(family=FONT, size=10)
-        ).grid(row=4, column=0, sticky="w", padx=28, pady=(0, 10))
-
-    def _sidebar_heading(self, text):
-        ctk.CTkLabel(self.sidebar, text=text, text_color=MUTED,
-                     font=ctk.CTkFont(family=FONT, size=11, weight="bold")
-                     ).pack(anchor="w", padx=22, pady=(26, 8))
+            footer,
+            text="PRIVACY: Local OpenCV processing only. Use this camera only where you have permission. Alerts require internet access.",
+            text_color=MUTED, font=ctk.CTkFont(family=MONO, size=10)
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            footer,
+            text=f"ARM DELAY: {ARM_DELAY_SECONDS}s  ·  5-SHOT BURST",
+            text_color=MUTED, font=ctk.CTkFont(family=MONO, size=10, weight="bold")
+        ).grid(row=0, column=1, sticky="e")
 
     def _status_card(self, parent, column, key, title, icon, initial):
-        card = ctk.CTkFrame(parent, fg_color=PANEL, corner_radius=14, border_width=1, border_color=BORDER)
-        card.grid(row=0, column=column, sticky="ew", padx=6, pady=4)
+        card = ctk.CTkFrame(parent, fg_color=SURFACE, corner_radius=14, border_width=1, border_color=BORDER)
+        card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 6, 0), pady=2)
         bar = ctk.CTkFrame(card, width=4, corner_radius=2, fg_color=MUTED)
-        bar.pack(side="left", fill="y", padx=(12, 0), pady=14)
+        bar.pack(side="left", fill="y", padx=(10, 0), pady=10)
         body = ctk.CTkFrame(card, fg_color="transparent")
-        body.pack(side="left", fill="both", expand=True, padx=12, pady=10)
+        body.pack(side="left", fill="both", expand=True, padx=10, pady=8)
         ctk.CTkLabel(body, text=f"{icon}  {title}", text_color=MUTED,
-                     font=ctk.CTkFont(family=FONT, size=10, weight="bold")).pack(anchor="w")
+                     font=ctk.CTkFont(family=MONO, size=9, weight="bold")).pack(anchor="w")
         value = ctk.CTkLabel(body, text=initial, text_color=TEXT,
-                             font=ctk.CTkFont(family=FONT, size=18, weight="bold"))
-        value.pack(anchor="w", pady=(2, 0))
-        self.cards[key] = (value, bar)
+                             font=ctk.CTkFont(family=FONT, size=14, weight="bold"))
+        value.pack(anchor="w", pady=(1, 0))
+        self.cards[key] = (value, bar, card)
 
     def _set_card(self, key, text, color):
-        value, bar = self.cards[key]
+        value, bar, card = self.cards[key]
         value.configure(text=text, text_color=color)
         bar.configure(fg_color=color)
+        card.configure(border_color=color if color != MUTED else BORDER)
 
     def _set_badge(self, state):
         self.badge_state = state
-        texts = {"offline": ("● OFFLINE", MUTED), "preview": ("● PREVIEW", CYAN),
-                 "arming": ("● ARMING", AMBER), "armed": ("● ARMED  ·  LIVE", GREEN)}
+        texts = {
+            "offline": ("● DISARMED · OFFLINE", MUTED),
+            "preview": ("● DOOR PREVIEW", PINK),
+            "arming": ("● ARMING...", LIME),
+            "armed": ("● ROOM ARMED · LIVE", GREEN),
+        }
         text, color = texts[state]
         self.live_badge.configure(text=text, text_color=color)
 
@@ -630,15 +745,17 @@ class NitaJarvisApp(ctk.CTk):
             return
         self._pulse_on = not self._pulse_on
         if self.badge_state == "armed":
-            self.live_badge.configure(text_color=GREEN if self._pulse_on else "#14633f")
+            self.live_badge.configure(text_color=GREEN if self._pulse_on else "#0b5231")
         elif self.badge_state == "arming":
-            self.live_badge.configure(text_color=AMBER if self._pulse_on else "#7a5a10")
-        self.after(600, self._pulse)
+            self.live_badge.configure(text_color=LIME if self._pulse_on else "#6f9200")
+        self.after(500, self._pulse)
 
     def _show_placeholder(self):
+        self._preview_ctk_image = None
+        self._preview_size = (0, 0)
         self.preview_label.configure(
             image=self.blank_image,
-            text=f"◉\n\nCamera offline\n\nPress “Start monitoring” — you'll get {ARM_DELAY_SECONDS} seconds to leave the room."
+            text=f"◉  OPTICAL SENSOR OFFLINE\n\nClick “ARM MY ROOM” or “START MONITORING” ({ARM_DELAY_SECONDS}s exit delay)\nor click “DOOR MAPPING” to frame your doorway."
         )
 
     # -------------------- location --------------------
@@ -650,11 +767,9 @@ class NitaJarvisApp(ctk.CTk):
         self.hostel_name = self.hostel_picker.get().strip() or "RNT hostel"
         self.block_number = self.block_entry.get().strip()
         self.room_number = self.room_entry.get().strip()
-        block = self.block_number or "not set"
-        room = self.room_number or "not set"
-        self.location_status.configure(
-            text=f"Alert location: {self.hostel_name}  |  Block: {block}  |  Room: {room}"
-        )
+        block = self.block_number or "—"
+        room = self.room_number or "—"
+        self.location_status.configure(text=f"{self.hostel_name} · Blk {block} · Rm {room}")
         self._log(f"Alert location updated: {self.hostel_name}, Block {block}, Room {room}.", "ok")
 
     def _location_for_alert(self):
@@ -703,9 +818,10 @@ class NitaJarvisApp(ctk.CTk):
             remaining = self.arm_deadline - time.monotonic()
             if remaining > 0:
                 secs = math.ceil(remaining)
-                self.countdown_label.configure(text=f"ARMS IN {secs:02d}s", text_color=AMBER)
+                self.countdown_label.configure(text=f"ARMS IN {secs:02d}s", text_color=LIME)
                 self.arm_progress.set(max(0.0, min(1.0, 1 - remaining / ARM_DELAY_SECONDS)))
-                self._set_card("motion", f"Arming in {secs}s", AMBER)
+                self._set_card("motion", f"Arming in {secs}s", LIME)
+                self.quick_arm_button.configure(text=f"⏳  ARMING ({secs:02d}S)", fg_color=LIME)
                 if self.badge_state != "arming":
                     self._set_badge("arming")
                 if secs <= 3 and secs != self._last_beep_sec:
@@ -715,103 +831,29 @@ class NitaJarvisApp(ctk.CTk):
                 self._armed_ui = True
                 self.arm_progress.grid_remove()
                 self.countdown_label.configure(text="ARMED", text_color=GREEN)
+                self.quick_arm_button.configure(text="●  ROOM ARMED", fg_color=GREEN)
                 self._set_card("motion", "Armed — watching", GREEN)
                 self._set_badge("armed")
                 beep(1400, 250)
         self.after(100, self._tick_countdown)
 
-    # -------------------- Supabase authentication and Telegram linking --------------------
+    # -------------------- Cloud Sync authentication and Telegram linking --------------------
     def _auth_headers(self):
         with self.auth_lock:
             access = self.supabase_access_token
         return {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {access}",
                 "Content-Type": "application/json"}
 
-    def _try_restore_session(self):
-        """Restore a refresh token from the OS credential vault, if keyring is installed."""
-        if keyring is None or not SUPABASE_URL or not SUPABASE_KEY:
-            return
-        # keyring does not expose account enumeration; use the last account hint only if stored.
-        try:
-            email = keyring.get_password("NITA_JARVIS_ACCOUNT", "last_email")
-            refresh = keyring.get_password("NITA_JARVIS", email) if email else None
-            if not email or not refresh:
-                return
-            def worker():
-                try:
-                    response = requests.post(
-                        f"{SUPABASE_URL}/auth/v1/token?grant_type=refresh_token",
-                        headers={"apikey": SUPABASE_KEY, "Content-Type": "application/json"},
-                        json={"refresh_token": refresh}, timeout=20
-                    )
-                    if not response.ok:
-                        return
-                    data = response.json()
-                    with self.auth_lock:
-                        self.supabase_access_token = data["access_token"]
-                        self.supabase_refresh_token = data.get("refresh_token", refresh)
-                        self.supabase_user_email = email
-                        self.supabase_authenticated = True
-                    if keyring is not None:
-                        keyring.set_password("NITA_JARVIS", email, self.supabase_refresh_token)
-                    self._ui(lambda: self._login_success_ui(email))
-                    self._ui(self.check_telegram_link)
-                except Exception as exc:
-                    self._log(f"Saved sign-in could not be restored: {type(exc).__name__}", "warn")
-            threading.Thread(target=worker, daemon=True).start()
-        except Exception:
-            return
-
-    def _toggle_tamper(self):
-        self.tamper_enabled = bool(self.tamper_switch.get())
-        self._log("Camera tamper protection " + ("enabled." if self.tamper_enabled else "disabled."), "info")
-        if not self.tamper_enabled:
-            self._stop_siren()
-            self._set_card("tamper", "Disabled", MUTED)
-
-    def _start_siren(self):
-        if winsound is None or (self.siren_thread and self.siren_thread.is_alive()):
-            return
-        self.siren_stop_event.clear()
-        def alarm_loop():
-            # Repeating two-tone alarm; user can stop it by disarming.
-            while not self.siren_stop_event.is_set():
-                try:
-                    winsound.Beep(1500, 450)
-                    if self.siren_stop_event.wait(0.08): break
-                    winsound.Beep(950, 550)
-                except Exception:
-                    break
-        self.siren_thread = threading.Thread(target=alarm_loop, daemon=True)
-        self.siren_thread.start()
-
-    def _stop_siren(self):
-        self.siren_stop_event.set()
-        self.tamper_latched = False
-
-    def _tamper_detected(self, frame, reason):
-        if self.tamper_latched:
-            return
-        self.tamper_latched = True
-        self._start_siren()
-        self._ui(lambda: self._set_card("tamper", "TAMPER ALERT", RED))
-        self._log(f"CAMERA TAMPER DETECTED: {reason}. Local siren activated.", "err")
-        payload = encode_jpeg(frame)
-        if payload:
-            caption = (f"NITA JARVIS — CAMERA TAMPER ALERT\n{self._location_for_alert()}\n"
-                       f"Possible camera covering detected.\nTime: {timestamp()}")
-            self._enqueue_photo((payload, caption))
-
     def handle_login(self):
         email = self.email_entry.get().strip()
         password = self.password_entry.get()
         if not SUPABASE_URL or not SUPABASE_KEY:
-            self._log("Supabase settings are missing. Check NITA_SUPABASE_URL and NITA_SUPABASE_PUBLISHABLE_KEY in Windows environment variables.", "err")
+            self._log("Cloud Sync settings are missing. Check your environment configuration.", "err")
             return
         if not email or not password:
             self._log("Enter your email and password first.", "warn")
             return
-        self.login_button.configure(state="disabled", text="Signing in…")
+        self.login_button.configure(state="disabled", text="SIGNING IN…")
         threading.Thread(target=self._login_worker, args=(email, password), daemon=True).start()
 
     def _login_worker(self, email, password):
@@ -827,24 +869,20 @@ class NitaJarvisApp(ctk.CTk):
                 self.supabase_refresh_token = data.get("refresh_token", "")
                 self.supabase_user_email = email
                 self.supabase_authenticated = True
-            if keyring is not None:
-                try:
-                    keyring.set_password("NITA_JARVIS_ACCOUNT", "last_email", email)
-                    keyring.set_password("NITA_JARVIS", email, data.get("refresh_token", ""))
-                except Exception:
-                    pass
             self._ui(lambda: self._login_success_ui(email))
         except Exception as exc:
             msg = str(exc)
             self._ui(lambda m=msg: self._login_failed_ui(m))
 
     def _login_success_ui(self, email):
-        self.login_button.configure(state="normal", text="Account ready")
-        self._set_card("telegram", "Link Telegram", AMBER)
+        self.login_button.configure(state="normal", text="CLOUD SYNCED ✓", fg_color=GREEN)
+        self.auth_status_label.configure(text=f"● SYNCED: {email}", text_color=GREEN)
+        self._set_card("telegram", "Link Telegram", PINK)
         self._log(f"Signed in as {email}. Now click Link Telegram.", "ok")
 
     def _login_failed_ui(self, message):
-        self.login_button.configure(state="normal", text="Log in")
+        self.login_button.configure(state="normal", text="USER SIGN-IN", fg_color=BLUE)
+        self.auth_status_label.configure(text="● SIGN-IN FAILED", text_color=RED)
         self._log(f"Login failed: {message}", "err")
 
     def refresh_supabase_session(self):
@@ -868,9 +906,9 @@ class NitaJarvisApp(ctk.CTk):
 
     def create_telegram_link(self):
         if not self.supabase_authenticated:
-            self._log("Please log in before linking Telegram.", "warn")
+            self._log("Please sign in to Account Login before linking Telegram.", "warn")
             return
-        self.connect_button.configure(state="disabled", text="Creating link…")
+        self.connect_button.configure(state="disabled", text="CREATING LINK…")
         threading.Thread(target=self._create_link_worker, daemon=True).start()
 
     def _create_link_worker(self):
@@ -885,85 +923,22 @@ class NitaJarvisApp(ctk.CTk):
             data = response.json()
             link = data.get("bot_url") or data.get("telegram_url") or data.get("url")
             if not link:
-                raise RuntimeError("The function response did not contain bot_url. Check create-telegram-link response format.")
+                raise RuntimeError("The cloud relay did not return a bot link.")
             self._ui(lambda u=link: self._open_telegram_link(u))
         except Exception as exc:
             msg = str(exc)
             self._ui(lambda m=msg: self._telegram_action_failed(m))
 
     def _open_telegram_link(self, url):
-        self.connect_button.configure(state="normal", text="Open Telegram link again")
+        self.connect_button.configure(state="normal", text="OPEN BOT LINK AGAIN")
         webbrowser.open(url)
-        self._log(
-            "Telegram link opened. Press START once in Telegram. "
-            "NITA JARVIS will check the connection automatically.", "info"
-        )
-        self._begin_telegram_auto_check()
-
-    def _begin_telegram_auto_check(self):
-        """Automatically detect Telegram linking after the user starts the bot."""
-        if self.telegram_linked or self.telegram_link_polling:
-            return
-        self.telegram_link_polling = True
-        self.telegram_poll_generation += 1
-        generation = self.telegram_poll_generation
-        self._log("Waiting for Telegram authorization (checking every 3 seconds)…", "info")
-        threading.Thread(
-            target=self._telegram_auto_check_worker,
-            args=(generation,),
-            daemon=True,
-        ).start()
-
-    def _telegram_auto_check_worker(self, generation):
-        attempts = 0
-        max_attempts = 100  # about five minutes
-        try:
-            while attempts < max_attempts and not self.shutdown_event.is_set():
-                if generation != self.telegram_poll_generation or self.telegram_linked:
-                    return
-                try:
-                    response = requests.post(
-                        f"{SUPABASE_URL}/functions/v1/telegram-link-status",
-                        headers=self._auth_headers(), json={}, timeout=15
-                    )
-                    if response.status_code == 401 and self.refresh_supabase_session():
-                        response = requests.post(
-                            f"{SUPABASE_URL}/functions/v1/telegram-link-status",
-                            headers=self._auth_headers(), json={}, timeout=15
-                        )
-                    if not response.ok:
-                        self._ui(lambda code=response.status_code: self._log(
-                            f"Automatic Telegram check failed (HTTP {code}).", "warn"
-                        ))
-                        return
-                    if bool(response.json().get("linked", False)):
-                        self._ui(lambda: self._telegram_status_ui(True))
-                        self._ui(lambda: self._log(
-                            "Telegram connected automatically. You can now arm your room.", "ok"
-                        ))
-                        return
-                except requests.RequestException as exc:
-                    if attempts % 10 == 0:
-                        self._ui(lambda kind=type(exc).__name__: self._log(
-                            f"Telegram check will retry ({kind}).", "warn"
-                        ))
-                attempts += 1
-                if self.shutdown_event.wait(3):
-                    return
-            if not self.shutdown_event.is_set() and not self.telegram_linked:
-                self._ui(lambda: self._log(
-                    "Still waiting for Telegram. Open the bot and press START once; "
-                    "the app cannot press START on your behalf.", "warn"
-                ))
-        finally:
-            if generation == self.telegram_poll_generation:
-                self.telegram_link_polling = False
+        self._log("Telegram link opened. Press Start in Telegram, then click Check Status.", "info")
 
     def check_telegram_link(self):
         if not self.supabase_authenticated:
-            self._log("Please log in first.", "warn")
+            self._log("Please sign in first.", "warn")
             return
-        self.status_button.configure(state="disabled", text="Checking…")
+        self.status_button.configure(state="disabled", text="CHECKING…")
         threading.Thread(target=self._check_link_worker, daemon=True).start()
 
     def _check_link_worker(self):
@@ -974,7 +949,7 @@ class NitaJarvisApp(ctk.CTk):
                 response = requests.post(f"{SUPABASE_URL}/functions/v1/telegram-link-status",
                     headers=self._auth_headers(), json={}, timeout=20)
             if not response.ok:
-                raise RuntimeError(f"Status check failed (HTTP {response.status_code}). Deploy telegram-link-status first.")
+                raise RuntimeError(f"Status check failed (HTTP {response.status_code}).")
             linked = bool(response.json().get("linked"))
             self._ui(lambda value=linked: self._telegram_status_ui(value))
         except Exception as exc:
@@ -982,20 +957,20 @@ class NitaJarvisApp(ctk.CTk):
             self._ui(lambda m=msg: self._telegram_action_failed(m))
 
     def _telegram_status_ui(self, linked):
-        self.status_button.configure(state="normal", text="Check Telegram status")
+        self.status_button.configure(state="normal", text="CHECK STATUS")
         self.telegram_linked = linked
         if linked:
-            self.telegram_poll_generation += 1
-            self.telegram_link_polling = False
+            self.tg_status_pill.configure(text="● LINKED ✓", text_color=GREEN)
             self._set_card("telegram", "Connected", GREEN)
-            self._log("Telegram is linked. You can start monitoring.", "ok")
+            self._log("Telegram is linked. You can arm your room and start monitoring.", "ok")
         else:
-            self._set_card("telegram", "Not linked", AMBER)
-            self._log("Telegram is not linked yet. Open Link Telegram and press Start in the bot.", "warn")
+            self.tg_status_pill.configure(text="● NOT LINKED", text_color=PINK)
+            self._set_card("telegram", "Not linked", PINK)
+            self._log("Telegram is not linked yet. Click Link Telegram and press Start in the bot.", "warn")
 
     def _telegram_action_failed(self, message):
-        self.connect_button.configure(state="normal", text="Link Telegram")
-        self.status_button.configure(state="normal", text="Check Telegram status")
+        self.connect_button.configure(state="normal", text="LINK TELEGRAM")
+        self.status_button.configure(state="normal", text="CHECK STATUS")
         self._log(f"Telegram setup error: {message}", "err")
 
     def _enqueue_photo(self, item):
@@ -1038,20 +1013,21 @@ class NitaJarvisApp(ctk.CTk):
                             headers=headers, data={"caption": caption}, files=files, timeout=35)
                     if response.ok:
                         self._ui(lambda: self._set_card("telegram", "Connected", GREEN))
-                        self._log("Photo sent through secure Telegram service.", "ok")
+                        self._log("Photo sent through secure Telegram relay.", "ok")
                         break
                     if response.status_code in (400, 403, 404):
                         self._log(f"Alert rejected (HTTP {response.status_code}); photo dropped: {response.text[:180]}", "err")
                         break
                     if response.status_code == 401:
-                        self._log("Session expired. Please log in again; queued photo is waiting.", "warn")
+                        self._log("Session expired. Please sign in again; queued photo is waiting.", "warn")
                         self.supabase_authenticated = False
-                        self._ui(lambda: self.login_button.configure(state="normal", text="Log in"))
+                        self._ui(lambda: self.auth_status_label.configure(text="● SESSION EXPIRED", text_color=RED))
+                        self._ui(lambda: self.login_button.configure(state="normal", text="USER SIGN-IN", fg_color=BLUE))
                         self.shutdown_event.wait(2)
                         continue
-                    raise RuntimeError(f"Supabase HTTP {response.status_code}: {response.text[:180]}")
+                    raise RuntimeError(f"Cloud Sync HTTP {response.status_code}: {response.text[:180]}")
                 except Exception as exc:
-                    self._ui(lambda: self._set_card("telegram", "Retrying…", AMBER))
+                    self._ui(lambda: self._set_card("telegram", "Retrying…", PINK))
                     self._log(f"Photo upload failed; retrying in {delay}s. ({type(exc).__name__}: {exc})", "warn")
                     self.shutdown_event.wait(delay)
                     delay = min(delay * 2, TELEGRAM_RETRY_MAX_SECONDS)
@@ -1069,10 +1045,10 @@ class NitaJarvisApp(ctk.CTk):
 
     def start_monitoring(self):
         if not self.supabase_authenticated:
-            self._log("Log in before starting monitoring.", "warn")
+            self._log("Sign in under Account Login before arming your room.", "warn")
             return
         if not self.telegram_linked:
-            self._log("Link Telegram and check its status before starting monitoring.", "warn")
+            self._log("Link Telegram and check status before arming your room.", "warn")
             return
         alive = self._camera_alive()
         if alive and self.stop_camera_event.is_set():
@@ -1080,25 +1056,23 @@ class NitaJarvisApp(ctk.CTk):
             return
         if alive and self.monitoring_active:
             return
-        # If the camera is already open in preview (from Select doorway), just arm it.
+        # If the camera is already open in preview (from Door Mapping), just arm it.
         self.monitoring_active = True
         self._armed_ui = False
         self._last_beep_sec = None
-        self._stop_siren()
-        self._last_tamper_alert = 0.0
         self.arm_deadline = time.monotonic() + ARM_DELAY_SECONDS
         self.arm_progress.set(0)
         self.arm_progress.grid()
-        self._set_card("camera", "Running" if alive else "Starting…", GREEN if alive else AMBER)
+        self._set_card("camera", "Running" if alive else "Starting…", GREEN if alive else LIME)
         self._set_badge("arming")
         if not alive:
             self._start_camera()
         self.start_button.configure(state="disabled")
+        self.quick_arm_button.configure(state="disabled", text="⏳  ARMING...")
         self.stop_button.configure(state="normal")
         self._log(f"Monitoring requested — arming in {ARM_DELAY_SECONDS}s. Leave the room now.", "warn")
 
     def stop_monitoring(self):
-        self._stop_siren()
         self.stop_camera_event.set()
         self.stop_button.configure(state="disabled")
         # Start is re-enabled only once the camera thread has really finished.
@@ -1123,10 +1097,10 @@ class NitaJarvisApp(ctk.CTk):
             # Open the camera in preview mode only: no monitoring, no alerts.
             self.monitoring_active = False
             self.arm_deadline = None
-            self._set_card("camera", "Starting…", AMBER)
+            self._set_card("camera", "Starting…", PINK)
             self._set_badge("preview")
             self._start_camera()
-            self._log("Opening the camera so you can pick the doorway (monitoring stays off).", "info")
+            self._log("Opening the camera for Door Mapping (monitoring stays off).", "info")
         self._open_roi_when_ready()
 
     def _open_roi_when_ready(self, tries=0):
@@ -1138,7 +1112,7 @@ class NitaJarvisApp(ctk.CTk):
             self.roi_window = RoiSelector(self, frame, self._set_roi)
             return
         if (not self._camera_alive() and tries > 3) or tries > 150:
-            self._log("Could not get an image from the camera to select the doorway.", "err")
+            self._log("Could not get an image from the camera for Door Mapping.", "err")
             return
         self.after(100, lambda: self._open_roi_when_ready(tries + 1))
 
@@ -1146,7 +1120,7 @@ class NitaJarvisApp(ctk.CTk):
         with self.roi_lock:
             self.roi = roi
         if roi:
-            self._log("Doorway area saved. Motion detection now focuses on that rectangle.", "ok")
+            self._log("Doorway zone saved. Motion detection now focuses on that rectangle.", "ok")
         else:
             self._log("Monitoring the full frame.", "info")
 
@@ -1157,23 +1131,40 @@ class NitaJarvisApp(ctk.CTk):
     def _camera_loop(self):
         camera = None
         keep_awake_enabled = False
+        keep_awake_process = None
         failed = False
         try:
-            camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-            if not camera.isOpened():
-                camera.release()
+            # Select the native OpenCV camera backend where possible.
+            if CURRENT_OS == "Windows":
+                camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+            elif CURRENT_OS == "Darwin":
+                camera = cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION)
+            else:
                 camera = cv2.VideoCapture(0)
-            if not camera.isOpened():
-                self._log("Could not open the webcam. Close other apps using it and try again.", "err")
+            if camera is None or not camera.isOpened():
+                if camera is not None:
+                    camera.release()
+                camera = cv2.VideoCapture(0)
+            if camera is None or not camera.isOpened():
+                self._log("Could not open the webcam. Check camera permissions and close other apps using it.", "err")
                 failed = True
                 return
 
+            # Keep the computer awake while the monitor is running.
             try:
-                ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
-                keep_awake_enabled = True
-                self._log("Windows sleep prevention enabled while monitoring.", "info")
-            except Exception:
-                self._log("Windows keep-awake request was unavailable on this computer.", "warn")
+                if CURRENT_OS == "Windows":
+                    ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+                    keep_awake_enabled = True
+                    self._log("Windows sleep prevention enabled while monitoring.", "info")
+                elif CURRENT_OS == "Darwin":
+                    keep_awake_process = subprocess.Popen(
+                        ["/usr/bin/caffeinate", "-dimsu"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    )
+                    keep_awake_enabled = True
+                    self._log("macOS sleep prevention enabled while monitoring.", "info")
+            except Exception as exc:
+                self._log(f"Keep-awake request unavailable: {exc}", "warn")
 
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             subtractor = self._new_subtractor()
@@ -1184,15 +1175,12 @@ class NitaJarvisApp(ctk.CTk):
             alert_until = 0.0
             burst_remaining = 0
             next_burst_time = 0.0
-            tamper_reference = None
-            tamper_started = None
-            last_tamper_notify = 0.0
 
             def _camera_ready():
                 if self.monitoring_active:
                     self._set_card("camera", "Running", GREEN)
                 else:
-                    self._set_card("camera", "Preview", CYAN)
+                    self._set_card("camera", "Preview", PINK)
                     self._set_badge("preview")
             self._ui(_camera_ready)
             self._log("Camera is running. The background model learns the empty room.", "ok")
@@ -1224,7 +1212,7 @@ class NitaJarvisApp(ctk.CTk):
                     rw = max(1, min(w, fw - rx))
                     rh = max(1, min(h, fh - ry))
                     region = frame[ry:ry + rh, rx:rx + rw]
-                    cv2.rectangle(display_frame, (rx, ry), (rx + rw, ry + rh), BGR_CYAN, 2)
+                    cv2.rectangle(display_frame, (rx, ry), (rx + rw, ry + rh), BGR_PINK, 2)
                 else:
                     rx = ry = 0
                     region = frame
@@ -1237,39 +1225,7 @@ class NitaJarvisApp(ctk.CTk):
                 armed = self.arm_deadline is not None and mono >= self.arm_deadline
                 if armed and not was_armed:
                     was_armed = True
-                    # Capture a reference scene once the exit countdown has finished.
-                    tamper_reference = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                     self._log("ARMED — monitoring is live.", "ok")
-                    self._ui(lambda: self._set_card("tamper", "Guard active", GREEN))
-
-                # Physical-cover detection: compare against the room scene captured at arming.
-                # It looks for sustained scene replacement plus a major loss of image texture.
-                if armed and self.tamper_enabled and tamper_reference is not None and not self.tamper_latched:
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    small = cv2.resize(gray, (160, 120), interpolation=cv2.INTER_AREA)
-                    ref_small = cv2.resize(tamper_reference, (160, 120), interpolation=cv2.INTER_AREA)
-                    diff_fraction = float((cv2.absdiff(small, ref_small) > 35).mean())
-                    texture = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-                    brightness = float(gray.mean())
-                    dark_cover = brightness < TAMPER_BRIGHTNESS_LOW
-                    replaced_scene = diff_fraction > TAMPER_DIFF_THRESHOLD
-                    low_detail_cover = texture < TAMPER_TEXTURE_THRESHOLD and replaced_scene
-                    suspected = dark_cover or low_detail_cover
-                    if suspected:
-                        if tamper_started is None:
-                            tamper_started = mono
-                        elif mono - tamper_started >= TAMPER_CONFIRM_SECONDS:
-                            reason = "dark image" if dark_cover else "scene covered or replaced"
-                            self._tamper_detected(frame, reason)
-                    else:
-                        tamper_started = None
-                        # Slowly adapt reference only when the scene is not suspected as covered.
-                        tamper_reference = cv2.addWeighted(tamper_reference, 0.995,
-                            cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), 0.005, 0)
-
-                if self.tamper_latched:
-                    put_text_outlined(display_frame, "!! CAMERA TAMPER - SIREN ACTIVE !!",
-                                      (24, 88), 0.7, BGR_RED, 2)
 
                 contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 big = [c for c in contours if cv2.contourArea(c) >= MOTION_MIN_AREA]
@@ -1280,7 +1236,7 @@ class NitaJarvisApp(ctk.CTk):
                     for c in big:
                         bx, by, bw, bh = cv2.boundingRect(c)
                         cv2.rectangle(display_frame, (rx + bx, ry + by), (rx + bx + bw, ry + by + bh),
-                                      BGR_GREEN, 2)
+                                      BGR_LIME, 2)
                     motion = frames_seen > WARMUP_FRAMES
 
                 if motion and now - last_event_time >= QUIET_SECONDS and burst_remaining == 0:
@@ -1294,7 +1250,7 @@ class NitaJarvisApp(ctk.CTk):
                     count = self.motion_events
                     self._ui(lambda: self._set_card("motion", "MOTION DETECTED", RED))
                     self._ui(lambda c=count, s=event_stamp: self.activity_summary.configure(
-                        text=f"Motion events: {c}     Last event: {s}"))
+                        text=f"Motion events: {c}  ·  Last event: {s}"))
                     self._log(f"Motion detected at {event_stamp}. Capturing {PHOTO_COUNT} photos.", "alert")
 
                 # One photo per second for the burst, kept in RAM only.
@@ -1331,17 +1287,26 @@ class NitaJarvisApp(ctk.CTk):
             self._log(f"Camera error: {exc}", "err")
             failed = True
         finally:
-            if camera is not None:
-                camera.release()
+            try:
+                if camera is not None:
+                    camera.release()
+            except Exception:
+                pass
             if keep_awake_enabled:
                 try:
-                    ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+                    if CURRENT_OS == "Windows":
+                        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+                    elif CURRENT_OS == "Darwin" and keep_awake_process is not None:
+                        keep_awake_process.terminate()
+                        try:
+                            keep_awake_process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            keep_awake_process.kill()
                 except Exception:
                     pass
             self._ui(lambda f=failed: self._camera_stopped_ui(f))
 
     def _camera_stopped_ui(self, failed=False):
-        self._stop_siren()
         self.monitoring_active = False
         self.arm_deadline = None
         self._armed_ui = False
@@ -1349,10 +1314,10 @@ class NitaJarvisApp(ctk.CTk):
             self.latest_frame = None
             self.latest_clean = None
         self.start_button.configure(state="normal")
+        self.quick_arm_button.configure(state="normal", text="⚡  ARM MY ROOM", fg_color=LIME)
         self.stop_button.configure(state="disabled")
         self._set_card("camera", "Camera error" if failed else "Stopped", RED if failed else MUTED)
         self._set_card("motion", "Waiting", MUTED)
-        self._set_card("tamper", "Standby", MUTED)
         self._set_badge("offline")
         self.arm_progress.grid_remove()
         self.countdown_label.configure(text="")
@@ -1381,15 +1346,21 @@ class NitaJarvisApp(ctk.CTk):
                     interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
                     small = cv2.resize(frame, (nw, nh), interpolation=interp)
                     image = Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
-                    ctk_image = ctk.CTkImage(light_image=image, dark_image=image, size=(nw, nh))
-                    self.preview_label.configure(image=ctk_image, text="")
-                    self.preview_label.image = ctk_image
+                    if self._preview_ctk_image is not None and self._preview_size == (nw, nh):
+                        self._preview_ctk_image.configure(light_image=image, dark_image=image)
+                    else:
+                        self._preview_ctk_image = ctk.CTkImage(
+                            light_image=image, dark_image=image, size=(nw, nh)
+                        )
+                        self._preview_size = (nw, nh)
+                        self.preview_label.configure(image=self._preview_ctk_image, text="")
+                        self.preview_label.image = self._preview_ctk_image
             except Exception:
                 pass
-        self.after(33, self._refresh_preview)
+        delay_ms = 33 if self._camera_alive() else 150
+        self.after(delay_ms, self._refresh_preview)
 
     def _on_close(self):
-        self._stop_siren()
         self.shutdown_event.set()
         self.stop_camera_event.set()
         if self.camera_thread and self.camera_thread.is_alive():

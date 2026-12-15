@@ -9,11 +9,11 @@ const PLATFORMS = [
     id: 'windows',
     title: 'Windows Agent',
     subtitle: 'Windows 10 / 11 (x64)',
-    metric: 'NITA_JARVIS_main.exe',
+    metric: 'NITA-JARVIS.exe',
     badge: 'READY-TO-RUN EXE',
     command:
-      'Invoke-WebRequest -Uri "https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v1.0.0/NITA_JARVIS_main.exe" -OutFile "NITA_JARVIS_main.exe"; .\\NITA_JARVIS_main.exe',
-    url: 'https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v1.0.0/NITA_JARVIS_main.exe',
+      'Invoke-WebRequest -Uri "https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v2.0.0/NITA-JARVIS.exe" -OutFile "NITA-JARVIS.exe"; .\\NITA-JARVIS.exe',
+    url: 'https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v2.0.0/NITA-JARVIS.exe',
     ctaLabel: 'DOWNLOAD .EXE',
     bullets: [
       'DirectShow (CAP_DSHOW) webcam pipeline',

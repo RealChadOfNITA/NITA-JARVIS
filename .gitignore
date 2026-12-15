@@ -27,11 +27,17 @@ dist-ssr
 !.env.example
 node_modules/
 dist/
-# Python files
+# Python files & build artifacts
 __pycache__/
 *.py[cod]
 .venv/
 venv/
+build/
+*.spec
+*.exe
+*.zip
+*backup*.py
+*(old)*
 
 # Local secrets and credentials
 .env
