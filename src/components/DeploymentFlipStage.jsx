@@ -76,96 +76,150 @@ export default function DeploymentFlipStage({ onGetStarted }) {
   const stageRef = useRef(null);
   const slotRefs = useRef({});
   const flipRefs = useRef({});
+  const centerIndexRef = useRef(0);
+  const isAnimatingRef = useRef(false);
+  const activeTlRef = useRef(null);
+  const metricsRef = useRef({ desktop: true, offsetX: 365, flankScale: 0.85 });
+
   const [centerIndex, setCenterIndex] = useState(0);
-  const [isAnimating, setIsAnimating] = useState(false);
   const [copied, setCopied] = useState(false);
   const [showReqs, setShowReqs] = useState(false);
 
-  const leftIndex = (centerIndex + 2) % 3;
+  const applySlotPositions = (activeIdx) => {
+    const { desktop, offsetX, flankScale } = metricsRef.current;
+    if (!desktop) {
+      PLATFORMS.forEach((p) => {
+        const el = slotRefs.current[p.id];
+        if (el) gsap.set(el, { clearProps: 'transform,x,scale,zIndex' });
+      });
+      return;
+    }
 
-  // Position all 3 slots symmetrically whenever centerIndex or breakpoint changes
+    const leftIdx = (activeIdx + 2) % 3;
+    PLATFORMS.forEach((p, idx) => {
+      const el = slotRefs.current[p.id];
+      if (!el) return;
+      const isCenter = idx === activeIdx;
+      const isLeft = idx === leftIdx;
+      gsap.set(el, {
+        x: isCenter ? 0 : isLeft ? -offsetX : offsetX,
+        scale: isCenter ? 1 : flankScale,
+        zIndex: isCenter ? 30 : 10,
+        force3D: true,
+      });
+    });
+  };
+
+  // Mount-only responsive matchMedia: positions slots immediately without
+  // reverting transforms between centerIndex updates.
   useGSAP(
     () => {
       const mm = gsap.matchMedia();
 
-      const applyPositions = (offsetX, flankScale, animate) => {
-        PLATFORMS.forEach((p, idx) => {
-          const el = slotRefs.current[p.id];
-          if (!el) return;
-
-          const isCenter = idx === centerIndex;
-          const isLeft = idx === leftIndex;
-          const targetX = isCenter ? 0 : isLeft ? -offsetX : offsetX;
-          const targetScale = isCenter ? 1 : flankScale;
-          const targetZ = isCenter ? 30 : 10;
-
-          gsap.set(el, { zIndex: targetZ });
-
-          if (animate) {
-            gsap.to(el, {
-              x: targetX,
-              scale: targetScale,
-              duration: 0.72,
-              ease: 'power3.inOut',
-              overwrite: 'auto',
-            });
-          } else {
-            gsap.set(el, { x: targetX, scale: targetScale });
-          }
-        });
+      const updateMetrics = (desktop, offsetX, flankScale) => {
+        metricsRef.current = { desktop, offsetX, flankScale };
+        if (!isAnimatingRef.current) {
+          applySlotPositions(centerIndexRef.current);
+        }
       };
 
-      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      mm.add('(min-width: 1280px)', () => updateMetrics(true, 365, 0.85));
+      mm.add('(min-width: 1024px) and (max-width: 1279px)', () => updateMetrics(true, 305, 0.82));
+      mm.add('(min-width: 768px) and (max-width: 1023px)', () => updateMetrics(true, 235, 0.78));
+      mm.add('(max-width: 767px)', () => updateMetrics(false, 0, 1));
 
-      mm.add('(min-width: 1280px)', () => {
-        applyPositions(365, 0.85, !reduced);
-      });
-      mm.add('(min-width: 1024px) and (max-width: 1279px)', () => {
-        applyPositions(305, 0.82, !reduced);
-      });
-      mm.add('(min-width: 768px) and (max-width: 1023px)', () => {
-        applyPositions(235, 0.78, !reduced);
-      });
-      mm.add('(max-width: 767px)', () => {
-        PLATFORMS.forEach((p) => {
-          const el = slotRefs.current[p.id];
-          if (el) gsap.set(el, { clearProps: 'transform,x,scale,zIndex' });
-        });
-      });
-
-      return () => mm.revert();
+      return () => {
+        activeTlRef.current?.kill();
+        mm.revert();
+      };
     },
-    { scope: stageRef, dependencies: [centerIndex, leftIndex] }
+    { scope: stageRef, dependencies: [] }
   );
 
   const selectPlatform = (nextIndex) => {
-    if (nextIndex === centerIndex || isAnimating) return;
+    const prevIndex = centerIndexRef.current;
+    if (nextIndex === prevIndex || isAnimatingRef.current) return;
 
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (reduced) {
+      centerIndexRef.current = nextIndex;
       setCenterIndex(nextIndex);
+      applySlotPositions(nextIndex);
       return;
     }
 
-    setIsAnimating(true);
+    isAnimatingRef.current = true;
+
+    const { desktop, offsetX, flankScale } = metricsRef.current;
     const incomingFlip = flipRefs.current[PLATFORMS[nextIndex].id];
+    const nextLeft = (nextIndex + 2) % 3;
 
+    activeTlRef.current?.kill();
     const tl = gsap.timeline({
-      onComplete: () => setIsAnimating(false),
+      onComplete: () => {
+        PLATFORMS.forEach((p, idx) => {
+          const el = slotRefs.current[p.id];
+          if (el && desktop) {
+            gsap.set(el, { zIndex: idx === nextIndex ? 30 : 10 });
+          }
+        });
+        if (incomingFlip) {
+          gsap.set(incomingFlip, { rotationY: 0 });
+        }
+        activeTlRef.current = null;
+        isAnimatingRef.current = false;
+      },
     });
+    activeTlRef.current = tl;
 
-    if (incomingFlip) {
-      tl.to(incomingFlip, {
-        transformPerspective: 1600,
-        rotationY: '+=360',
-        duration: 0.88,
-        ease: 'back.inOut(1.1)',
+    if (desktop) {
+      PLATFORMS.forEach((p, idx) => {
+        const el = slotRefs.current[p.id];
+        if (!el) return;
+        const isIncoming = idx === nextIndex;
+        const isOutgoing = idx === prevIndex;
+        const isLeft = idx === nextLeft;
+
+        gsap.set(el, {
+          zIndex: isIncoming ? 40 : isOutgoing ? 20 : 10,
+        });
+
+        tl.to(
+          el,
+          {
+            x: isIncoming ? 0 : isLeft ? -offsetX : offsetX,
+            scale: isIncoming ? 1 : flankScale,
+            duration: 0.72,
+            ease: 'power3.inOut',
+            force3D: true,
+          },
+          0
+        );
       });
     }
 
-    tl.call(() => {
-      setCenterIndex(nextIndex);
-    }, null, 0.34);
+    if (incomingFlip) {
+      tl.fromTo(
+        incomingFlip,
+        { rotationY: 0 },
+        {
+          rotationY: 360,
+          duration: 0.84,
+          ease: 'power2.inOut',
+          force3D: true,
+        },
+        0
+      );
+    }
+
+    tl.call(
+      () => {
+        centerIndexRef.current = nextIndex;
+        setCenterIndex(nextIndex);
+      },
+      null,
+      0.34
+    );
   };
 
   const activePlatform = PLATFORMS[centerIndex];
