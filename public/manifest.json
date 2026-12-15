@@ -1,0 +1,19 @@
+{
+  "name": "NITA JARVIS - Smart Hostel Security",
+  "short_name": "NITA JARVIS",
+  "description": "Turn your laptop into a motion-aware hostel sentinel with OpenCV detection and instant Telegram alerts.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#c1ff00",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["security", "utilities", "productivity"]
+}
