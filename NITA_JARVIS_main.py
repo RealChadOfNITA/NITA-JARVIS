@@ -31,6 +31,11 @@ except ImportError:  # not on Windows
     winsound = None
 
 
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 # -------------------- SETTINGS --------------------
 ARM_DELAY_SECONDS = 20            # countdown after pressing Start monitoring
 PHOTO_COUNT = 5
@@ -42,20 +47,33 @@ WARMUP_FRAMES = 30                # frames the background model learns before de
 MAX_QUEUED_PHOTOS = 50            # oldest photos are dropped beyond this (limits RAM use offline)
 TELEGRAM_RETRY_START_SECONDS = 5
 TELEGRAM_RETRY_MAX_SECONDS = 60
+def _bundle_search_dirs():
+    dirs = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.append(Path(meipass))
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        dirs.append(exe_dir)
+        dirs.append(exe_dir.parent / "Resources")
+        dirs.append(exe_dir.parent / "Frameworks")
+    dirs.append(Path(__file__).resolve().parent)
+    dirs.append(Path.cwd())
+    return dirs
+
+
 def _resource_path(rel_path: str) -> Path:
-    """Resolve bundled PyInstaller (_MEIPASS) or source-relative resource paths."""
-    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    return base / rel_path
+    """Resolve bundled PyInstaller (_MEIPASS / macOS .app) or source-relative resource paths."""
+    for base in _bundle_search_dirs():
+        candidate = base / rel_path
+        if candidate.exists():
+            return candidate
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / rel_path
 
 
 def _load_env_file() -> None:
     """Populate os.environ from bundled or local .env files without overriding existing vars."""
-    candidates = []
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        candidates.append(Path(meipass) / ".env")
-    candidates.append(Path(__file__).resolve().parent / ".env")
-    candidates.append(Path.cwd() / ".env")
+    candidates = [d / ".env" for d in _bundle_search_dirs()]
 
     seen = set()
     for env_path in candidates:
@@ -149,11 +167,14 @@ def encode_jpeg(frame):
 
 
 def beep(freq=1000, ms=150):
-    if winsound is None:
-        return
     def _run():
         try:
-            winsound.Beep(freq, ms)
+            if CURRENT_OS == "Windows" and winsound is not None:
+                winsound.Beep(freq, ms)
+            elif CURRENT_OS == "Darwin":
+                sound = "/System/Library/Sounds/Glass.aiff" if freq >= 1200 else "/System/Library/Sounds/Tink.aiff"
+                if os.path.exists(sound):
+                    subprocess.run(["/usr/bin/afplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
         except Exception:
             pass
     threading.Thread(target=_run, daemon=True).start()
@@ -251,13 +272,19 @@ class RoiSelector(ctk.CTkToplevel):
                       border_width=1, border_color=BORDER, hover_color=PANEL_ALT, text_color=MUTED,
                       command=self.destroy).pack(side="left", padx=6)
 
+        self.transient(parent)
         self.after(200, self._focus)
 
     def _focus(self):
         try:
+            if not self.winfo_exists():
+                return
             self.lift()
-            self.focus_force()
-            self.grab_set()
+            if CURRENT_OS == "Darwin":
+                self.focus_set()
+            else:
+                self.focus_force()
+                self.grab_set()
         except tk.TclError:
             pass
 
@@ -302,14 +329,28 @@ class NitaJarvisApp(ctk.CTk):
         super().__init__()
 
         self.title("NITA JARVIS — Mark-I Hostel Sentinel")
-        self.geometry("1380x860")
-        self.minsize(1160, 740)
+        sw = max(800, self.winfo_screenwidth())
+        sh = max(600, self.winfo_screenheight())
+        win_w = min(1380, max(960, sw - 48))
+        win_h = min(860, max(640, sh - 96))
+        min_w = min(1160, max(820, sw - 80))
+        min_h = min(740, max(560, sh - 120))
+        self.geometry(f"{win_w}x{min(win_h, sh - 60)}")
+        self.minsize(min_w, min_h)
         self.configure(fg_color=BG)
-        if platform.system() == "Windows":
+        if CURRENT_OS == "Windows":
             try:
                 ico = _resource_path("nita-jarviis-icon.ico")
                 if ico.is_file():
                     self.iconbitmap(str(ico))
+            except Exception:
+                pass
+        else:
+            try:
+                png = _resource_path("Nita Jarvis Security Shield.png")
+                if png.is_file():
+                    self._icon_photo = tk.PhotoImage(file=str(png))
+                    self.iconphoto(True, self._icon_photo)
             except Exception:
                 pass
         ctk.set_appearance_mode("dark")
@@ -1128,25 +1169,49 @@ class NitaJarvisApp(ctk.CTk):
     def _new_subtractor():
         return cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=40, detectShadows=False)
 
+    @staticmethod
+    def _open_camera():
+        if CURRENT_OS == "Windows":
+            candidates = [(0, cv2.CAP_DSHOW), (0, None), (1, cv2.CAP_DSHOW)]
+        elif CURRENT_OS == "Darwin":
+            candidates = [(0, cv2.CAP_AVFOUNDATION), (0, None), (1, cv2.CAP_AVFOUNDATION)]
+        else:
+            candidates = [(0, None), (1, None)]
+
+        for index, backend in candidates:
+            cam = None
+            try:
+                cam = cv2.VideoCapture(index) if backend is None else cv2.VideoCapture(index, backend)
+                if cam is not None and cam.isOpened():
+                    if CURRENT_OS == "Darwin":
+                        time.sleep(0.15)
+                        for _ in range(4):
+                            cam.grab()
+                    return cam
+            except Exception:
+                pass
+            if cam is not None:
+                try:
+                    cam.release()
+                except Exception:
+                    pass
+        return None
+
     def _camera_loop(self):
         camera = None
         keep_awake_enabled = False
         keep_awake_process = None
         failed = False
         try:
-            # Select the native OpenCV camera backend where possible.
-            if CURRENT_OS == "Windows":
-                camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-            elif CURRENT_OS == "Darwin":
-                camera = cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION)
-            else:
-                camera = cv2.VideoCapture(0)
+            camera = self._open_camera()
             if camera is None or not camera.isOpened():
-                if camera is not None:
-                    camera.release()
-                camera = cv2.VideoCapture(0)
-            if camera is None or not camera.isOpened():
-                self._log("Could not open the webcam. Check camera permissions and close other apps using it.", "err")
+                if CURRENT_OS == "Darwin":
+                    self._log(
+                        "Could not open the Mac camera. Allow access in System Settings → Privacy & Security → Camera and close other apps using it.",
+                        "err",
+                    )
+                else:
+                    self._log("Could not open the webcam. Check camera permissions and close other apps using it.", "err")
                 failed = True
                 return
 
@@ -1170,6 +1235,7 @@ class NitaJarvisApp(ctk.CTk):
             subtractor = self._new_subtractor()
             last_roi = None
             frames_seen = 0
+            read_failures = 0
             was_armed = False
             last_event_time = 0.0
             alert_until = 0.0
@@ -1187,10 +1253,15 @@ class NitaJarvisApp(ctk.CTk):
 
             while not self.stop_camera_event.is_set():
                 success, frame = camera.read()
-                if not success:
-                    self._log("Could not read a camera frame; stopping.", "err")
-                    failed = True
-                    break
+                if not success or frame is None:
+                    read_failures += 1
+                    if read_failures >= 20:
+                        self._log("Could not read a camera frame; stopping.", "err")
+                        failed = True
+                        break
+                    time.sleep(0.05)
+                    continue
+                read_failures = 0
 
                 frame = cv2.flip(frame, 1)
                 display_frame = frame.copy()
@@ -1332,17 +1403,22 @@ class NitaJarvisApp(ctk.CTk):
         if frame is not None and counter != self._shown_counter:
             self._shown_counter = counter
             try:
-                try:
-                    scaling = self._get_window_scaling()
-                except Exception:
+                if not self.preview_label.winfo_exists():
+                    return
+                if CURRENT_OS == "Darwin":
                     scaling = 1.0
+                else:
+                    try:
+                        scaling = self._get_window_scaling()
+                    except Exception:
+                        scaling = 1.0
                 # Size from the holder (not the label) so the preview can shrink again.
                 avail_w = (self.preview_holder.winfo_width() - 8) / scaling
                 avail_h = (self.preview_holder.winfo_height() - 8) / scaling
                 if avail_w > 50 and avail_h > 50:
                     fh, fw = frame.shape[:2]
                     scale = min(avail_w / fw, avail_h / fh)
-                    nw, nh = max(1, int(fw * scale)), max(1, int(fh * scale))
+                    nw, nh = max(2, int(fw * scale)), max(2, int(fh * scale))
                     interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
                     small = cv2.resize(frame, (nw, nh), interpolation=interp)
                     image = Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))

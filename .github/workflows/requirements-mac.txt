@@ -1,0 +1,5 @@
+opencv-python
+requests
+customtkinter
+pillow
+pyinstaller
