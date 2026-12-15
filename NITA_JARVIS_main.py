@@ -414,6 +414,11 @@ class NitaJarvisApp(ctk.CTk):
         self.after(100, self._tick_countdown)
         self.after(500, self._pulse)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        if CURRENT_OS == "Darwin":
+            try:
+                self.createcommand("::tk::mac::Quit", self._on_close)
+            except tk.TclError:
+                pass
         self._log("Welcome to NITA Jarvis. Sign in to Cloud Sync, link Telegram, and click ARM MY ROOM.", "info")
 
     # -------------------- thread-safe UI calls --------------------

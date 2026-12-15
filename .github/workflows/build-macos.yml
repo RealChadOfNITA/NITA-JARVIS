@@ -2,9 +2,17 @@ name: Build NITA JARVIS for macOS
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub release tag to attach NITA_JARVIS_macOS.dmg (e.g. v2.0.0)"
+        required: false
+        default: "v2.0.0"
   push:
     tags:
       - "v*"
+
+permissions:
+  contents: write
 
 jobs:
   build-macos:
@@ -73,6 +81,25 @@ jobs:
           codesign --force --deep --sign - --entitlements entitlements.plist "dist/NITA_JARVIS.app"
           codesign --verify --deep --strict "dist/NITA_JARVIS.app"
 
+      - name: Smoke-test bundled macOS app
+        run: |
+          defaults read "$(pwd)/dist/NITA_JARVIS.app/Contents/Info.plist" NSCameraUsageDescription
+          ENV_FOUND=$(find dist/NITA_JARVIS.app -name ".env" | head -n 1)
+          echo "Bundled .env: $ENV_FOUND"
+          test -n "$ENV_FOUND"
+          "dist/NITA_JARVIS.app/Contents/MacOS/NITA_JARVIS" >/tmp/nita_smoke.log 2>&1 &
+          APP_PID=$!
+          sleep 6
+          if ! kill -0 $APP_PID 2>/dev/null; then
+            echo "::error::NITA_JARVIS exited prematurely on macOS!"
+            cat /tmp/nita_smoke.log || true
+            ls -la ~/Library/Logs/DiagnosticReports || true
+            exit 1
+          fi
+          echo "macOS GUI smoke test passed (PID $APP_PID still alive after 6s)."
+          kill $APP_PID || true
+          wait $APP_PID 2>/dev/null || true
+
       - name: Package DMG installer
         run: |
           mkdir -p dmg_stage
@@ -82,8 +109,16 @@ jobs:
             -srcfolder dmg_stage \
             -ov -format UDZO "dist/NITA_JARVIS_macOS.dmg"
 
-      - name: Upload macOS installer
+      - name: Upload macOS installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: NITA-JARVIS-macOS
           path: dist/NITA_JARVIS_macOS.dmg
+
+      - name: Attach DMG to GitHub Release
+        if: github.ref_type == 'tag' || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          gh release upload "$TARGET_TAG" "dist/NITA_JARVIS_macOS.dmg" --clobber
