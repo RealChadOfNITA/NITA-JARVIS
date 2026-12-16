@@ -29,8 +29,8 @@ const PLATFORMS = [
     metric: 'NITA_JARVIS_macOS.dmg',
     badge: 'APPLE SILICON DMG',
     command:
-      'curl -L -o NITA_JARVIS_macOS.dmg "https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v1.0.1/NITA_JARVIS_macOS.dmg" && open NITA_JARVIS_macOS.dmg',
-    url: 'https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v1.0.1/NITA_JARVIS_macOS.dmg',
+      'curl -L -o NITA_JARVIS_macOS.dmg "https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v2.0.0/NITA_JARVIS_macOS.dmg" && open NITA_JARVIS_macOS.dmg',
+    url: 'https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v2.0.0/NITA_JARVIS_macOS.dmg',
     ctaLabel: 'DOWNLOAD .DMG',
     bullets: [
       'AVFoundation native camera capture',

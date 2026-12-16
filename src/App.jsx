@@ -9,7 +9,7 @@ import Footer from './components/Footer';
 const WINDOWS_DOWNLOAD_URL =
   'https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v2.0.0/NITA-JARVIS.exe';
 const MACOS_DOWNLOAD_URL =
-  'https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v1.0.1/NITA_JARVIS_macOS.dmg';
+  'https://github.com/RealChadOfNITA/NITA-JARVIS/releases/download/v2.0.0/NITA_JARVIS_macOS.dmg';
 
 function App() {
   const [page, setPage] = useState('home');
