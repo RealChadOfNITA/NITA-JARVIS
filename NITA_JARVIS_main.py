@@ -5,6 +5,7 @@ Requires: pip install opencv-python requests customtkinter pillow
 Telegram bot credentials stay on the backend relay; never add them to this file.
 """
 import io
+import json
 import math
 import os
 import platform
@@ -47,6 +48,83 @@ WARMUP_FRAMES = 30                # frames the background model learns before de
 MAX_QUEUED_PHOTOS = 50            # oldest photos are dropped beyond this (limits RAM use offline)
 TELEGRAM_RETRY_START_SECONDS = 5
 TELEGRAM_RETRY_MAX_SECONDS = 60
+_SESSION_LOCK = threading.Lock()
+
+
+def _session_file_path() -> Path:
+    """Return a permanent user-writable path for session.json (PyInstaller-safe)."""
+    base_dir = os.environ.get("LOCALAPPDATA")
+    if not base_dir:
+        if platform.system() == "Darwin":
+            base_dir = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+        else:
+            base_dir = os.path.expanduser("~")
+    return Path(base_dir) / "NITA-JARVIS" / "session.json"
+
+
+def _load_session_data() -> dict:
+    path = _session_file_path()
+    with _SESSION_LOCK:
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+
+def _save_session_data(updates: dict) -> None:
+    path = _session_file_path()
+    with _SESSION_LOCK:
+        current = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    current = loaded
+            except Exception:
+                current = {}
+        current.update(updates)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(current, indent=2), encoding="utf-8")
+        os.replace(tmp_path, path)
+        if platform.system() != "Windows":
+            try:
+                os.chmod(path, 0o600)
+            except Exception:
+                pass
+
+
+def _clear_session_fields(*keys: str, extra_updates: dict | None = None) -> None:
+    path = _session_file_path()
+    with _SESSION_LOCK:
+        current = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    current = loaded
+            except Exception:
+                current = {}
+        for k in keys:
+            current.pop(k, None)
+        if extra_updates:
+            current.update(extra_updates)
+        if not current:
+            try:
+                if path.exists():
+                    path.unlink()
+            except Exception:
+                pass
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(current, indent=2), encoding="utf-8")
+        os.replace(tmp_path, path)
+
+
 def _bundle_search_dirs():
     dirs = []
     meipass = getattr(sys, "_MEIPASS", None)
@@ -419,7 +497,8 @@ class NitaJarvisApp(ctk.CTk):
                 self.createcommand("::tk::mac::Quit", self._on_close)
             except tk.TclError:
                 pass
-        self._log("Welcome to NITA Jarvis. Sign in to Cloud Sync, link Telegram, and click ARM MY ROOM.", "info")
+        self._log("Welcome to NITA Jarvis. Sign in once — your Cloud Sync session and Telegram link restore automatically.", "info")
+        threading.Thread(target=self._restore_session_worker, daemon=True).start()
 
     # -------------------- thread-safe UI calls --------------------
     def _ui(self, fn):
@@ -660,13 +739,26 @@ class NitaJarvisApp(ctk.CTk):
         )
         self.password_entry.pack(fill="x", padx=16, pady=(0, 12))
 
+        auth_actions = ctk.CTkFrame(auth_card, fg_color="transparent")
+        auth_actions.pack(fill="x", padx=16, pady=(0, 16))
+        auth_actions.grid_columnconfigure(0, weight=1)
+
         self.login_button = ctk.CTkButton(
-            auth_card, text="USER SIGN-IN", height=42, corner_radius=21,
+            auth_actions, text="USER SIGN-IN", height=42, corner_radius=21,
             fg_color=BLUE, hover_color="#334ee6", text_color=TEXT,
             font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
             command=self.handle_login
         )
-        self.login_button.pack(fill="x", padx=16, pady=(0, 16))
+        self.login_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self.logout_button = ctk.CTkButton(
+            auth_actions, text="SIGN OUT", width=92, height=42, corner_radius=21,
+            fg_color=BG, hover_color=RED, text_color=MUTED,
+            border_width=1, border_color=BORDER, text_color_disabled="#4a4a55",
+            font=ctk.CTkFont(family=MONO, size=10, weight="bold"),
+            command=self.handle_sign_out, state="disabled"
+        )
+        self.logout_button.grid(row=0, column=1, sticky="e")
 
         # #5 TELEGRAM LINKING CARD
         tg_card = ctk.CTkFrame(cards_row, fg_color=SURFACE, corner_radius=18,
@@ -698,14 +790,27 @@ class NitaJarvisApp(ctk.CTk):
         )
         self.connect_button.pack(fill="x", padx=16, pady=(0, 8))
 
+        tg_sub_row = ctk.CTkFrame(tg_card, fg_color="transparent")
+        tg_sub_row.pack(fill="x", padx=16, pady=(0, 16))
+        tg_sub_row.grid_columnconfigure(0, weight=1)
+
         self.status_button = ctk.CTkButton(
-            tg_card, text="CHECK STATUS", height=36, corner_radius=18,
+            tg_sub_row, text="CHECK STATUS", height=36, corner_radius=18,
             fg_color=BG, hover_color=PANEL_ALT, text_color=LIME,
             border_width=1, border_color=LIME,
             font=ctk.CTkFont(family=MONO, size=11, weight="bold"),
             command=self.check_telegram_link
         )
-        self.status_button.pack(fill="x", padx=16, pady=(0, 16))
+        self.status_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self.unlink_tg_button = ctk.CTkButton(
+            tg_sub_row, text="UNLINK", width=78, height=36, corner_radius=18,
+            fg_color=BG, hover_color=RED, text_color=MUTED,
+            border_width=1, border_color=BORDER, text_color_disabled="#4a4a55",
+            font=ctk.CTkFont(family=MONO, size=10, weight="bold"),
+            command=self.unlink_telegram, state="disabled"
+        )
+        self.unlink_tg_button.grid(row=0, column=1, sticky="e")
 
         # Subordinate Activity Log (visually quieter than the 5 hero controls)
         log_panel = ctk.CTkFrame(right_col, fg_color=PANEL, corner_radius=16,
@@ -890,6 +995,161 @@ class NitaJarvisApp(ctk.CTk):
         return {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {access}",
                 "Content-Type": "application/json"}
 
+    def _restore_session_worker(self):
+        if self.shutdown_event.is_set() or not SUPABASE_URL or not SUPABASE_KEY:
+            return
+        saved = _load_session_data()
+        saved_access = (saved.get("access_token") or "").strip()
+        saved_refresh = (saved.get("refresh_token") or "").strip()
+        saved_email = (saved.get("email") or "").strip()
+        explicitly_unlinked = bool(saved.get("telegram_unlinked"))
+
+        if not saved_refresh and not saved_access:
+            return
+
+        self._ui(lambda: self.auth_status_label.configure(text="● RESTORING SESSION…", text_color=LIME))
+
+        restored_access = ""
+        restored_refresh = saved_refresh
+        restored_email = saved_email
+
+        try:
+            if saved_refresh:
+                response = requests.post(
+                    f"{SUPABASE_URL}/auth/v1/token?grant_type=refresh_token",
+                    headers={"apikey": SUPABASE_KEY, "Content-Type": "application/json"},
+                    json={"refresh_token": saved_refresh},
+                    timeout=15,
+                )
+                if response.ok:
+                    data = response.json()
+                    restored_access = data.get("access_token", "")
+                    restored_refresh = data.get("refresh_token", saved_refresh)
+                    user_info = data.get("user") if isinstance(data.get("user"), dict) else {}
+                    restored_email = user_info.get("email") or restored_email
+                elif response.status_code in (400, 401, 403):
+                    _clear_session_fields("access_token", "refresh_token", "email", "telegram_linked")
+                    self._ui(self._restore_expired_ui)
+                    return
+                else:
+                    raise RuntimeError(f"HTTP {response.status_code}")
+            elif saved_access:
+                response = requests.get(
+                    f"{SUPABASE_URL}/auth/v1/user",
+                    headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {saved_access}"},
+                    timeout=15,
+                )
+                if response.ok:
+                    user_info = response.json()
+                    restored_access = saved_access
+                    restored_email = user_info.get("email") or restored_email
+                elif response.status_code in (401, 403):
+                    _clear_session_fields("access_token", "refresh_token", "email", "telegram_linked")
+                    self._ui(self._restore_expired_ui)
+                    return
+                else:
+                    raise RuntimeError(f"HTTP {response.status_code}")
+        except Exception as exc:
+            self._ui(lambda m=type(exc).__name__: self._restore_offline_ui(m))
+            return
+
+        if not restored_access:
+            self._ui(self._restore_expired_ui)
+            return
+
+        with self.auth_lock:
+            self.supabase_access_token = restored_access
+            self.supabase_refresh_token = restored_refresh
+            self.supabase_user_email = restored_email
+            self.supabase_authenticated = True
+
+        _save_session_data({
+            "email": restored_email,
+            "access_token": restored_access,
+            "refresh_token": restored_refresh,
+        })
+        self._ui(lambda e=restored_email: self._restore_login_ui(e))
+
+        if explicitly_unlinked:
+            return
+
+        # Automatically validate & reconnect saved Telegram link
+        try:
+            tg_resp = requests.post(
+                f"{SUPABASE_URL}/functions/v1/telegram-link-status",
+                headers=self._auth_headers(),
+                json={},
+                timeout=15,
+            )
+            if tg_resp.status_code == 401 and self.refresh_supabase_session():
+                tg_resp = requests.post(
+                    f"{SUPABASE_URL}/functions/v1/telegram-link-status",
+                    headers=self._auth_headers(),
+                    json={},
+                    timeout=15,
+                )
+            if tg_resp.ok:
+                linked = bool(tg_resp.json().get("linked"))
+                _save_session_data({"telegram_linked": linked, "telegram_unlinked": False})
+                self._ui(lambda v=linked: self._telegram_status_ui(v, restored=True))
+        except Exception:
+            if saved.get("telegram_linked"):
+                self._ui(lambda: self._telegram_status_ui(True, restored=True))
+
+    def _restore_login_ui(self, email):
+        if email and not self.email_entry.get().strip():
+            self.email_entry.insert(0, email)
+        label = email or "Account active"
+        self.login_button.configure(state="normal", text="CLOUD SYNCED ✓", fg_color=GREEN)
+        self.logout_button.configure(state="normal", border_color=RED, text_color=RED)
+        self.auth_status_label.configure(text=f"● SYNCED: {label}", text_color=GREEN)
+        self._log(f"Cloud Sync session restored automatically ({label}).", "ok")
+
+    def _restore_expired_ui(self):
+        self.auth_status_label.configure(text="● SIGNED OUT", text_color=MUTED)
+        self.login_button.configure(state="normal", text="USER SIGN-IN", fg_color=BLUE)
+        self.logout_button.configure(state="disabled", border_color=BORDER, text_color=MUTED)
+        self._log("Saved Cloud Sync session expired — please sign in again.", "warn")
+
+    def _restore_offline_ui(self, err_name):
+        self.auth_status_label.configure(text="● SIGNED OUT", text_color=MUTED)
+        self._log(f"Could not auto-restore Cloud Sync session ({err_name}).", "warn")
+
+    def handle_sign_out(self):
+        if self.monitoring_active or self._camera_alive():
+            self.stop_monitoring()
+        with self.auth_lock:
+            self.supabase_access_token = ""
+            self.supabase_refresh_token = ""
+            self.supabase_user_email = ""
+            self.supabase_authenticated = False
+            self.telegram_linked = False
+        _clear_session_fields(
+            "email", "access_token", "refresh_token",
+            "telegram_linked", "telegram_unlinked", "telegram_bot_token", "telegram_chat_id",
+        )
+        self.password_entry.delete(0, "end")
+        self.auth_status_label.configure(text="● SIGNED OUT", text_color=MUTED)
+        self.login_button.configure(state="normal", text="USER SIGN-IN", fg_color=BLUE)
+        self.logout_button.configure(state="disabled", border_color=BORDER, text_color=MUTED)
+        self.tg_status_pill.configure(text="● NOT CONNECTED", text_color=MUTED)
+        self.connect_button.configure(state="normal", text="LINK TELEGRAM")
+        self.unlink_tg_button.configure(state="disabled", border_color=BORDER, text_color=MUTED)
+        self._set_card("telegram", "Not connected", MUTED)
+        self._log("Signed out and cleared saved Cloud Sync credentials.", "info")
+
+    def unlink_telegram(self):
+        self.telegram_linked = False
+        _clear_session_fields(
+            "telegram_linked", "telegram_bot_token", "telegram_chat_id",
+            extra_updates={"telegram_unlinked": True},
+        )
+        self.tg_status_pill.configure(text="● NOT CONNECTED", text_color=MUTED)
+        self.connect_button.configure(state="normal", text="LINK TELEGRAM")
+        self.unlink_tg_button.configure(state="disabled", border_color=BORDER, text_color=MUTED)
+        self._set_card("telegram", "Not linked", PINK)
+        self._log("Telegram credentials cleared from this device. Click Link Telegram to reconnect.", "info")
+
     def handle_login(self):
         email = self.email_entry.get().strip()
         password = self.password_entry.get()
@@ -910,30 +1170,44 @@ class NitaJarvisApp(ctk.CTk):
             if not response.ok:
                 raise RuntimeError(response.json().get("msg") or response.json().get("message") or f"Login failed (HTTP {response.status_code})")
             data = response.json()
+            access = data["access_token"]
+            refresh = data.get("refresh_token", "")
             with self.auth_lock:
-                self.supabase_access_token = data["access_token"]
-                self.supabase_refresh_token = data.get("refresh_token", "")
+                self.supabase_access_token = access
+                self.supabase_refresh_token = refresh
                 self.supabase_user_email = email
                 self.supabase_authenticated = True
+            _save_session_data({
+                "email": email,
+                "access_token": access,
+                "refresh_token": refresh,
+            })
             self._ui(lambda: self._login_success_ui(email))
+            # Check whether this account already has Telegram linked
+            saved = _load_session_data()
+            if not saved.get("telegram_unlinked"):
+                self._check_link_worker()
         except Exception as exc:
             msg = str(exc)
             self._ui(lambda m=msg: self._login_failed_ui(m))
 
     def _login_success_ui(self, email):
         self.login_button.configure(state="normal", text="CLOUD SYNCED ✓", fg_color=GREEN)
+        self.logout_button.configure(state="normal", border_color=RED, text_color=RED)
         self.auth_status_label.configure(text=f"● SYNCED: {email}", text_color=GREEN)
-        self._set_card("telegram", "Link Telegram", PINK)
-        self._log(f"Signed in as {email}. Now click Link Telegram.", "ok")
+        self._set_card("telegram", "Checking…", LIME)
+        self._log(f"Signed in as {email}. Session saved for automatic sign-in.", "ok")
 
     def _login_failed_ui(self, message):
         self.login_button.configure(state="normal", text="USER SIGN-IN", fg_color=BLUE)
+        self.logout_button.configure(state="disabled", border_color=BORDER, text_color=MUTED)
         self.auth_status_label.configure(text="● SIGN-IN FAILED", text_color=RED)
         self._log(f"Login failed: {message}", "err")
 
     def refresh_supabase_session(self):
         with self.auth_lock:
             refresh = self.supabase_refresh_token
+            email = self.supabase_user_email
         if not refresh:
             return False
         try:
@@ -943,9 +1217,16 @@ class NitaJarvisApp(ctk.CTk):
             if not response.ok:
                 return False
             data = response.json()
+            new_access = data["access_token"]
+            new_refresh = data.get("refresh_token", refresh)
             with self.auth_lock:
-                self.supabase_access_token = data["access_token"]
-                self.supabase_refresh_token = data.get("refresh_token", refresh)
+                self.supabase_access_token = new_access
+                self.supabase_refresh_token = new_refresh
+            _save_session_data({
+                "email": email,
+                "access_token": new_access,
+                "refresh_token": new_refresh,
+            })
             return True
         except Exception:
             return False
@@ -954,6 +1235,7 @@ class NitaJarvisApp(ctk.CTk):
         if not self.supabase_authenticated:
             self._log("Please sign in to Account Login before linking Telegram.", "warn")
             return
+        _save_session_data({"telegram_unlinked": False})
         self.connect_button.configure(state="disabled", text="CREATING LINK…")
         threading.Thread(target=self._create_link_worker, daemon=True).start()
 
@@ -997,22 +1279,29 @@ class NitaJarvisApp(ctk.CTk):
             if not response.ok:
                 raise RuntimeError(f"Status check failed (HTTP {response.status_code}).")
             linked = bool(response.json().get("linked"))
+            _save_session_data({"telegram_linked": linked, "telegram_unlinked": False})
             self._ui(lambda value=linked: self._telegram_status_ui(value))
         except Exception as exc:
             msg = str(exc)
             self._ui(lambda m=msg: self._telegram_action_failed(m))
 
-    def _telegram_status_ui(self, linked):
+    def _telegram_status_ui(self, linked, restored=False):
         self.status_button.configure(state="normal", text="CHECK STATUS")
         self.telegram_linked = linked
         if linked:
             self.tg_status_pill.configure(text="● LINKED ✓", text_color=GREEN)
+            self.unlink_tg_button.configure(state="normal", border_color=RED, text_color=RED)
             self._set_card("telegram", "Connected", GREEN)
-            self._log("Telegram is linked. You can arm your room and start monitoring.", "ok")
+            if restored:
+                self._log("Telegram link restored automatically.", "ok")
+            else:
+                self._log("Telegram is linked. You can arm your room and start monitoring.", "ok")
         else:
             self.tg_status_pill.configure(text="● NOT LINKED", text_color=PINK)
+            self.unlink_tg_button.configure(state="disabled", border_color=BORDER, text_color=MUTED)
             self._set_card("telegram", "Not linked", PINK)
-            self._log("Telegram is not linked yet. Click Link Telegram and press Start in the bot.", "warn")
+            if not restored:
+                self._log("Telegram is not linked yet. Click Link Telegram and press Start in the bot.", "warn")
 
     def _telegram_action_failed(self, message):
         self.connect_button.configure(state="normal", text="LINK TELEGRAM")
